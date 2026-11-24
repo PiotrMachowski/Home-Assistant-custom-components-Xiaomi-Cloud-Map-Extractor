@@ -25,6 +25,7 @@ from .vacuums.base.model import VacuumConfig, VacuumApi
 from .vacuums.base.vacuum_base import BaseXiaomiCloudVacuum
 from .vacuums.vacuum_dreame import DreameCloudVacuum
 from .vacuums.vacuum_roborock import RoborockCloudVacuum
+from .vacuums.vacuum_roborock_e2 import RoborockE2CloudVacuum
 from .vacuums.vacuum_roidmi import RoidmiCloudVacuum
 from .vacuums.vacuum_unsupported import UnsupportedCloudVacuum
 from .vacuums.vacuum_viomi import ViomiCloudVacuum
@@ -47,6 +48,13 @@ AVAILABLE_VACUUM_PLATFORMS: dict[VacuumApi, Type[BaseXiaomiCloudVacuum]] = {v.va
     XiaomiCloudVacuum,
     UnsupportedCloudVacuum
 ]}
+
+# models that use the API of their platform, but need their own connector class
+MODEL_SPECIFIC_VACUUM_PLATFORMS: dict[str, Type[BaseXiaomiCloudVacuum]] = {
+    model: v for v in [
+        RoborockE2CloudVacuum,
+    ] for model in v.MODELS
+}
 
 
 class XiaomiCloudMapExtractorConnector:
@@ -206,6 +214,9 @@ class XiaomiCloudMapExtractorConnector:
             self._config.texts,
         )
         vacuum_class = AVAILABLE_VACUUM_PLATFORMS.get(self._used_api, UnsupportedCloudVacuum)
+        model_class = MODEL_SPECIFIC_VACUUM_PLATFORMS.get(self._config.model)
+        if model_class is not None and model_class.vacuum_platform() == self._used_api:
+            vacuum_class = model_class
         return vacuum_class(vacuum_config)
 
     def force_refresh(self):

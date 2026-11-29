@@ -43,6 +43,7 @@ class TwoFactorAuthRequiredException(XiaomiCloudMapExtractorException):
     flag: int = 8
     masked_destination: str | None = None
     locale: str = "en_US"
+    identity_session: str | None = None
 
 
 class InvalidTwoFactorCodeException(XiaomiCloudMapExtractorException):

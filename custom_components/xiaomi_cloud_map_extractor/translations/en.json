@@ -42,7 +42,7 @@
         "data": {
           "two_factor_code": "Verification code"
         },
-        "description": "Xiaomi sent a verification code to {destination}. Enter that code below. Do not open the identity URL first if you are using this code — that can invalidate the Home Assistant ticket.\n\nIf the code is rejected, open this URL on a device with the same public IP as Home Assistant, complete the check there, then submit this form with the code field empty:\n[{verification_url}]({verification_url})",
+        "description": "After this form appears, Xiaomi emails a new verification code to {destination}. Enter that newest code below. Do not use an older code, and do not open the identity URL first if you are using this code — that can invalidate the Home Assistant ticket.\n\nIf the code is rejected, open this URL on a device with the same public IP as Home Assistant, complete the check there, then submit this form with the code field empty:\n[{verification_url}]({verification_url})",
         "title": "Two-factor authentication"
       },
       "confirm_data": {

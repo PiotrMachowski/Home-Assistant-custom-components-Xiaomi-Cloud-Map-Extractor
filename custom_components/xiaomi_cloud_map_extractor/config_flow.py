@@ -44,6 +44,7 @@ from .connector.utils.exceptions import (
 from .connector.vacuums.base.model import VacuumApi
 from .connector.xiaomi_cloud.const import IDENTITY_FLAG_PHONE
 from .connector.xiaomi_cloud.connector import XiaomiCloudConnector, XiaomiCloudDeviceInfo
+from .connector.xiaomi_cloud.utils import create_xiaomi_cookie_jar
 from .const import (
     DOMAIN,
     CONF_USED_MAP_API,
@@ -100,7 +101,7 @@ class XiaomiCloudMapExtractorFlowHandler(ConfigFlow, domain=DOMAIN):
         """Import an entry."""
 
         def session_creator() -> ClientSession:
-            return async_create_clientsession(self.hass)
+            return async_create_clientsession(self.hass, cookie_jar=create_xiaomi_cookie_jar())
 
         data, options = await create_config_entry_data_from_yaml(import_info, session_creator)
         self._async_abort_entries_match({CONF_HOST: import_info[CONF_HOST]})
@@ -150,7 +151,7 @@ class XiaomiCloudMapExtractorFlowHandler(ConfigFlow, domain=DOMAIN):
             self._password = user_input.get(CONF_PASSWORD)
 
             def session_creator() -> ClientSession:
-                return async_create_clientsession(self.hass)
+                return async_create_clientsession(self.hass, cookie_jar=create_xiaomi_cookie_jar())
 
             self._connector = XiaomiCloudConnector(session_creator)
             try:
@@ -189,7 +190,7 @@ class XiaomiCloudMapExtractorFlowHandler(ConfigFlow, domain=DOMAIN):
             if self._connector is None:
 
                 def session_creator() -> ClientSession:
-                    return async_create_clientsession(self.hass)
+                    return async_create_clientsession(self.hass, cookie_jar=create_xiaomi_cookie_jar())
 
                 self._connector = XiaomiCloudConnector(session_creator)
 

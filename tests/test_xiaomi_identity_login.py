@@ -6,6 +6,7 @@ import types
 import unittest
 from pathlib import Path
 from typing import Any, Callable
+from urllib.parse import urlparse as _urlparse
 
 # Load connector modules without executing Home Assistant package __init__.
 _ROOT = Path(__file__).resolve().parents[1]
@@ -92,7 +93,13 @@ class FakeCookieJar:
             self._cookies[key] = FakeMorsel(key, str(value))
 
     def filter_cookies(self, url: str) -> FakeCookieMap:
-        return FakeCookieMap(self._cookies)
+        path = _urlparse(str(url)).path or "/"
+        matched: dict[str, FakeMorsel] = {}
+        for key, morsel in self._cookies.items():
+            cookie_path = morsel.get("path") or "/"
+            if cookie_path == "/" or path.startswith(cookie_path):
+                matched[key] = morsel
+        return FakeCookieMap(matched)
 
     def set(self, key: str, value: str, **extra: Any) -> None:
         self._cookies[key] = FakeMorsel(key, value, extra)
@@ -205,6 +212,18 @@ class TwoFactorLoginTests(unittest.IsolatedAsyncioTestCase):
         self.connector = XiaomiCloudConnector(lambda: self.session)
         await self.connector.create_session()
 
+    def _add_failed_already_verified_fallbacks(self) -> None:
+        self.session.add(
+            "GET",
+            "identity/result/check",
+            FakeResponse(status=200, body=_json_body({"code": 10001})),
+        )
+        self.session.add(
+            "GET",
+            "pass/serviceLogin?",
+            FakeResponse(body=_json_body({"code": 0})),
+        )
+
     async def test_prefixed_code2_does_not_hit_result_check(self) -> None:
         self.session.add(
             "POST",
@@ -225,6 +244,7 @@ class TwoFactorLoginTests(unittest.IsolatedAsyncioTestCase):
             FakeResponse(body=_json_body({"code": 70016, "description": "invalid ticket"})),
         )
 
+        self._add_failed_already_verified_fallbacks()
         with self.assertRaises(InvalidTwoFactorCodeException):
             await self.connector.continue_login_with_two_factor("000000", _two_factor_exception())
 
@@ -333,12 +353,6 @@ class TwoFactorLoginTests(unittest.IsolatedAsyncioTestCase):
             "identity/auth/verifyEmail",
             FakeResponse(body=_json_body({"code": 0, "maskedEmail": "a***@example.com"})),
         )
-        self.session.add(
-            "POST",
-            "sendEmailTicket",
-            FakeResponse(body=_json_body({"code": 0})),
-        )
-
         with self.assertRaises(TwoFactorAuthRequiredException) as raised:
             await self.connector._raise_two_factor_exception(
                 "https://account.xiaomi.com/fe/service/identity/authStart?sid=xiaomiio&context=ctx1"
@@ -348,7 +362,10 @@ class TwoFactorLoginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(raised.exception.masked_destination, "a***@example.com")
         get_urls = self.session.urls("GET")
         self.assertTrue(any("verifyEmail" in url for url in get_urls))
-        self.assertTrue(any("sendEmailTicket" in url for url in self.session.urls("POST")))
+        self.assertFalse(any("sendEmailTicket" in url for url in self.session.urls("POST")))
+        probe = next(call for call in self.session.calls if call[0] == "GET" and "verifyEmail" in call[1])
+        self.assertEqual(probe[2]["params"]["context"], "ctx1")
+        self.assertEqual(probe[2]["params"]["sid"], "xiaomiio")
 
     async def test_phone_flag_uses_verify_phone(self) -> None:
         self.session.add(
@@ -385,3 +402,203 @@ class TwoFactorLoginTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(result)
         self.assertTrue(any("verifyPhone" in url for url in self.session.urls("POST")))
         self.assertFalse(any("verifyEmail" in url for url in self.session.urls("POST")))
+
+    async def test_raise_two_factor_phone_sends_sms_ticket(self) -> None:
+        self.session.add(
+            "GET",
+            "authStart",
+            FakeResponse(url="https://account.xiaomi.com/fe/service/identity/authStart?sid=xiaomiio&context=ctx1"),
+        )
+        self.session.add(
+            "GET",
+            "identity/list",
+            FakeResponse(body=_json_body({"code": 0, "flag": 4, "options": [4]})),
+        )
+        self.session.add(
+            "GET",
+            "identity/auth/verifyPhone",
+            FakeResponse(body=_json_body({"code": 0, "maskedPhone": "123****89"})),
+        )
+        self.session.add(
+            "POST",
+            "sendPhoneTicket",
+            FakeResponse(body=_json_body({"code": 0, "maskedPhone": "123****89"})),
+        )
+
+        with self.assertRaises(TwoFactorAuthRequiredException) as raised:
+            await self.connector._raise_two_factor_exception(
+                "https://account.xiaomi.com/fe/service/identity/authStart?sid=xiaomiio&context=ctx1"
+            )
+
+        self.assertEqual(raised.exception.flag, IDENTITY_FLAG_PHONE)
+        self.assertEqual(raised.exception.masked_destination, "123****89")
+        self.assertTrue(any("sendPhoneTicket" in url for url in self.session.urls("POST")))
+        self.assertFalse(any("sendEmailTicket" in url for url in self.session.urls("POST")))
+
+    async def test_identity_list_uses_notification_locale(self) -> None:
+        self.session.add(
+            "GET",
+            "authStart",
+            FakeResponse(
+                url="https://account.xiaomi.com/fe/service/identity/authStart?sid=xiaomiio&context=ctx1&_locale=pl_PL"
+            ),
+        )
+        self.session.add(
+            "GET",
+            "identity/list",
+            FakeResponse(body=_json_body({"code": 0, "flag": 8, "options": [8]})),
+        )
+        self.session.add(
+            "GET",
+            "identity/auth/verifyEmail",
+            FakeResponse(body=_json_body({"code": 0, "maskedEmail": "a***@example.com"})),
+        )
+
+        with self.assertRaises(TwoFactorAuthRequiredException) as raised:
+            await self.connector._raise_two_factor_exception(
+                "https://account.xiaomi.com/fe/service/identity/authStart?sid=xiaomiio&context=ctx1&_locale=pl_PL"
+            )
+
+        self.assertEqual(raised.exception.locale, "pl_PL")
+        list_call = next(call for call in self.session.calls if call[0] == "GET" and "identity/list" in call[1])
+        self.assertEqual(list_call[2]["params"]["_locale"], "pl_PL")
+
+    async def test_cookie_value_reads_identity_path_cookies(self) -> None:
+        self.session.cookie_jar.set("ick", "ick-from-identity", path="/identity")
+        self.session.cookie_jar.set("identity_session", "sess", path="/identity")
+        self.assertIsNone(
+            self.session.cookie_jar.filter_cookies("https://account.xiaomi.com").get("ick")
+        )
+        self.assertEqual(self.connector._cookie_value("ick"), "ick-from-identity")
+        self.assertEqual(self.connector._cookie_value("identity_session"), "sess")
+
+    async def test_verify_sends_identity_ick_and_reuses_session(self) -> None:
+        captured: dict[str, Any] = {}
+        session_id = id(self.connector._session_data.session)
+        self.session.cookie_jar.set("ick", "ick-from-identity", path="/identity")
+
+        def verify(_session: RouterSession, _method: str, _url: str, kwargs: dict[str, Any]) -> FakeResponse:
+            captured.update(kwargs)
+            return FakeResponse(body=_json_body({"code": 0, "location": SUCCESS_LOCATION}))
+
+        def sts(_session: RouterSession, _method: str, _url: str, _kwargs: dict[str, Any]) -> FakeResponse:
+            _session.cookie_jar.set("serviceToken", "service-token-value")
+            _session.cookie_jar.set("userId", "12345", **{"max-age": "2592000"})
+            return FakeResponse(status=200, body="ok", url=STS_URL)
+
+        self.session.add("POST", "identity/auth/verifyEmail", verify)
+        self.session.add("GET", "identity/result/check", FakeResponse(status=302, headers={"Location": AUTH2_END}))
+        self.session.add(
+            "GET",
+            "serviceLoginAuth2/end",
+            FakeResponse(
+                status=302,
+                headers={
+                    "Location": STS_URL,
+                    "extension-pragma": json.dumps({"ssecurity": SSECURITY}),
+                },
+            ),
+        )
+        self.session.add("GET", "sts.api.io.mi.com", sts)
+
+        await self.connector.continue_login_with_two_factor("654321", _two_factor_exception())
+        self.assertEqual(captured["data"]["ick"], "ick-from-identity")
+        self.assertEqual(captured["data"]["trust"], "true")
+        self.assertEqual(id(self.connector._session_data.session), session_id)
+
+    async def test_empty_code_skips_verify_email(self) -> None:
+        self._add_failed_already_verified_fallbacks()
+        with self.assertRaises(TwoFactorCompletionException):
+            await self.connector.continue_login_after_external_two_factor(_two_factor_exception())
+        self.assertFalse(any("verifyEmail" in url for url in self.session.urls("POST")))
+        self.assertTrue(any("result/check" in url for url in self.session.urls("GET")))
+
+    async def test_invalid_ticket_70014_retries_password_login(self) -> None:
+        self.connector._username = "user@example.com"
+        self.connector._password = "secret"
+        service_login_calls = {"n": 0}
+
+        def service_login(
+            _session: RouterSession, _method: str, _url: str, _kwargs: dict[str, Any]
+        ) -> FakeResponse:
+            service_login_calls["n"] += 1
+            if service_login_calls["n"] == 1:
+                return FakeResponse(body=_json_body({"code": 0}))
+            return FakeResponse(body=_json_body({"_sign": "sig"}))
+
+        def sts(_session: RouterSession, _method: str, _url: str, _kwargs: dict[str, Any]) -> FakeResponse:
+            token = FakeMorsel("serviceToken", "after-browser")
+            _session.cookie_jar.set("serviceToken", "after-browser")
+            _session.cookie_jar.set("userId", "55", **{"max-age": "2592000"})
+            response = FakeResponse(status=200, body="ok", url=STS_URL)
+            response.cookies = FakeCookieMap({"serviceToken": token, "userId": FakeMorsel("userId", "55")})
+            return response
+
+        self.session.add(
+            "POST",
+            "identity/auth/verifyEmail",
+            FakeResponse(
+                body=_json_body(
+                    {"code": 70014, "action": "", "title": "", "tips": "Verification code error", "desc": "验证码错误"}
+                )
+            ),
+        )
+        self.session.add(
+            "GET",
+            "identity/result/check",
+            FakeResponse(status=200, body=_json_body({"code": 10001})),
+        )
+        self.session.add("GET", "pass/serviceLogin?", service_login)
+
+        def auth2(_session: RouterSession, _method: str, _url: str, _kwargs: dict[str, Any]) -> FakeResponse:
+            response = FakeResponse(
+                body=_json_body(
+                    {
+                        "ssecurity": SSECURITY,
+                        "userId": "55",
+                        "cUserId": "c55",
+                        "location": STS_URL,
+                    }
+                )
+            )
+            response.cookies = FakeCookieMap(
+                {"userId": FakeMorsel("userId", "55", {"max-age": "2592000"})}
+            )
+            return response
+
+        self.session.add("POST", "serviceLoginAuth2", auth2)
+        self.session.add("GET", "sts.api.io.mi.com", sts)
+
+        result = await self.connector.continue_login_with_two_factor("111111", _two_factor_exception())
+        self.assertTrue(result)
+        self.assertEqual(self.connector._session_data.ssecurity, SSECURITY)
+        self.assertEqual(self.connector._session_data.serviceToken, "after-browser")
+        self.assertEqual(service_login_calls["n"], 2)
+
+    async def test_email_probe_failure_falls_back_to_send_ticket(self) -> None:
+        self.session.add(
+            "GET",
+            "authStart",
+            FakeResponse(url="https://account.xiaomi.com/fe/service/identity/authStart?sid=xiaomiio&context=ctx1"),
+        )
+        self.session.add(
+            "GET",
+            "identity/list",
+            FakeResponse(body=_json_body({"code": 0, "flag": 8, "options": [8]})),
+        )
+        self.session.add(
+            "GET",
+            "identity/auth/verifyEmail",
+            FakeResponse(body=_json_body({"code": 87001})),
+        )
+        self.session.add(
+            "POST",
+            "sendEmailTicket",
+            FakeResponse(body=_json_body({"code": 0, "maskedEmail": "a***@example.com"})),
+        )
+
+        with self.assertRaises(TwoFactorAuthRequiredException):
+            await self.connector._raise_two_factor_exception(
+                "https://account.xiaomi.com/fe/service/identity/authStart?sid=xiaomiio&context=ctx1"
+            )
+        self.assertTrue(any("sendEmailTicket" in url for url in self.session.urls("POST")))

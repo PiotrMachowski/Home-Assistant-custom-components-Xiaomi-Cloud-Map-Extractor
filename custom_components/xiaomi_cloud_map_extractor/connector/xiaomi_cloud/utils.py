@@ -5,9 +5,15 @@ import json
 import os
 import random
 
+from aiohttp import CookieJar
 from Crypto.Cipher import ARC4
 
 from .const import IDENTITY_FLAG_PHONE
+
+
+def create_xiaomi_cookie_jar() -> CookieJar:
+    """Store Xiaomi identity cookies (Path=/identity) without quoting values."""
+    return CookieJar(unsafe=True, quote_cookie=False)
 
 
 def generate_nonce(millis: int):

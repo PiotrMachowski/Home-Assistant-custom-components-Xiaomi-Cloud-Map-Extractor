@@ -42,7 +42,7 @@
         "data": {
           "two_factor_code": "Verification code"
         },
-        "description": "Xiaomi sent a verification code to {destination}. Enter it below.\n\nIf the code does not arrive, or verification still fails, open this URL on a device that has the same public IP as your Home Assistant instance, complete the check there, then submit again (the code can be left empty after that):\n[{verification_url}]({verification_url})",
+        "description": "Xiaomi sent a verification code to {destination}. Enter that code below. Do not open the identity URL first if you are using this code — that can invalidate the Home Assistant ticket.\n\nIf the code is rejected, open this URL on a device with the same public IP as Home Assistant, complete the check there, then submit this form with the code field empty:\n[{verification_url}]({verification_url})",
         "title": "Two-factor authentication"
       },
       "confirm_data": {

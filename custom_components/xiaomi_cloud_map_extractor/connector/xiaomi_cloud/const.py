@@ -1,5 +1,8 @@
 from typing import Final
 
+IDENTITY_FLAG_PHONE: Final = 4
+IDENTITY_FLAG_EMAIL: Final = 8
+
 SERVER_CN: Final = "cn"
 SERVER_DE: Final = "de"
 SERVER_US: Final = "us"

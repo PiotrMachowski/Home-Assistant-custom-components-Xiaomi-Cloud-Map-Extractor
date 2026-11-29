@@ -34,12 +34,15 @@ from vacuum_map_parser_base.config.image_config import ImageConfig
 from vacuum_map_parser_base.config.size import Sizes
 
 from .connector.utils.exceptions import (
-    XiaomiCloudMapExtractorException,
-    TwoFactorAuthRequiredException,
     CaptchaRequiredException,
     FailedLoginException,
+    InvalidTwoFactorCodeException,
+    TwoFactorAuthRequiredException,
+    TwoFactorCompletionException,
+    XiaomiCloudMapExtractorException,
 )
 from .connector.vacuums.base.model import VacuumApi
+from .connector.xiaomi_cloud.const import IDENTITY_FLAG_PHONE
 from .connector.xiaomi_cloud.connector import XiaomiCloudConnector, XiaomiCloudDeviceInfo
 from .const import (
     DOMAIN,
@@ -416,10 +419,21 @@ class XiaomiCloudMapExtractorFlowHandler(ConfigFlow, domain=DOMAIN):
         errors: dict[str, str] = {}
 
         if user_input is not None:
-            two_factor_code = user_input[CONF_TWO_FACTOR_CODE]
+            two_factor_code = (user_input.get(CONF_TWO_FACTOR_CODE) or "").strip()
             try:
-                await self._connector.continue_login_with_two_factor(two_factor_code, self._two_factor_exception)
+                if two_factor_code:
+                    await self._connector.continue_login_with_two_factor(
+                        two_factor_code, self._two_factor_exception
+                    )
+                else:
+                    await self._connector.continue_login_after_external_two_factor(
+                        self._two_factor_exception
+                    )
                 return await self._after_auth()
+            except InvalidTwoFactorCodeException:
+                errors[CONF_TWO_FACTOR_CODE] = "invalid_two_factor"
+            except TwoFactorCompletionException:
+                errors["base"] = "two_factor_failed"
             except TwoFactorAuthRequiredException as e:
                 self._two_factor_exception = e
                 return await self.async_step_auth_two_factor()
@@ -430,16 +444,29 @@ class XiaomiCloudMapExtractorFlowHandler(ConfigFlow, domain=DOMAIN):
                 _LOGGER.error(e, exc_info=True)
                 return self.async_abort(reason="unknown")
 
+        exception = self._two_factor_exception
+        verification_url = exception.url if exception else ""
+        destination = exception.masked_destination if exception else None
+        channel = "email"
+        if exception is not None and exception.flag == IDENTITY_FLAG_PHONE:
+            channel = "phone"
+        if not destination:
+            destination = "your email" if channel == "email" else "your phone"
+
         return self.async_show_form(
             step_id="auth_two_factor",
             data_schema=vol.Schema(
                 {
-                    vol.Required(
+                    vol.Optional(
                         CONF_TWO_FACTOR_CODE
                     ): str
                 }
             ),
             errors=errors,
+            description_placeholders={
+                "verification_url": verification_url,
+                "destination": destination,
+            },
         )
 
     async def _validate_vacuum(self: Self, host: str, token: str, used_map_api: VacuumApi) -> bool:

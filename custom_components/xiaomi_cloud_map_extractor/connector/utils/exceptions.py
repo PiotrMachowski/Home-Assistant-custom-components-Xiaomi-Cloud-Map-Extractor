@@ -40,6 +40,16 @@ class TwoFactorAuthRequiredException(XiaomiCloudMapExtractorException):
     url: str
     headers: dict[str, str]
     context: str
+    flag: int = 8
+    masked_destination: str | None = None
+
+
+class InvalidTwoFactorCodeException(XiaomiCloudMapExtractorException):
+    pass
+
+
+class TwoFactorCompletionException(XiaomiCloudMapExtractorException):
+    pass
 
 
 @dataclass

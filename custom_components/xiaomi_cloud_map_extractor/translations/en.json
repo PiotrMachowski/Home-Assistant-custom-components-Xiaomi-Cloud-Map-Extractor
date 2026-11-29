@@ -9,6 +9,8 @@
     },
     "error": {
       "invalid_captcha": "Invalid captcha provided, try again.",
+      "invalid_two_factor": "Invalid verification code, try again.",
+      "two_factor_failed": "Could not complete Xiaomi verification. Open the identity URL on a device with the same public IP as Home Assistant, then try the code again or leave it empty after finishing in the browser.",
       "cloud_login_error": "Could not login to Xiaomi Cloud, check the credentials.",
       "cloud_no_devices": "No vacuums found for this Xiaomi Cloud account.",
       "invalid_vacuum": "Connection to vacuum failed, please check the configuration."
@@ -38,9 +40,9 @@
       },
       "auth_two_factor": {
         "data": {
-          "two_factor_code": "Two-factor code"
+          "two_factor_code": "Verification code"
         },
-        "description": "Please provide the two-factor authentication code from the email.",
+        "description": "Xiaomi sent a verification code to {destination}. Enter it below.\n\nIf the code does not arrive, or verification still fails, open this URL on a device that has the same public IP as your Home Assistant instance, complete the check there, then submit again (the code can be left empty after that):\n[{verification_url}]({verification_url})",
         "title": "Two-factor authentication"
       },
       "confirm_data": {

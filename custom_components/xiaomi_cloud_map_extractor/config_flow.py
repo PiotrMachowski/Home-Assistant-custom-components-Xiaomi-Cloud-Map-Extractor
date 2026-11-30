@@ -34,13 +34,17 @@ from vacuum_map_parser_base.config.image_config import ImageConfig
 from vacuum_map_parser_base.config.size import Sizes
 
 from .connector.utils.exceptions import (
-    XiaomiCloudMapExtractorException,
-    TwoFactorAuthRequiredException,
     CaptchaRequiredException,
     FailedLoginException,
+    InvalidTwoFactorCodeException,
+    TwoFactorAuthRequiredException,
+    TwoFactorCompletionException,
+    XiaomiCloudMapExtractorException,
 )
 from .connector.vacuums.base.model import VacuumApi
+from .connector.xiaomi_cloud.const import IDENTITY_FLAG_PHONE
 from .connector.xiaomi_cloud.connector import XiaomiCloudConnector, XiaomiCloudDeviceInfo
+from .connector.xiaomi_cloud.utils import create_xiaomi_cookie_jar
 from .const import (
     DOMAIN,
     CONF_USED_MAP_API,
@@ -82,6 +86,7 @@ class XiaomiCloudMapExtractorFlowHandler(ConfigFlow, domain=DOMAIN):
         self._connector: XiaomiCloudConnector | None = None
         self._captcha_exception: CaptchaRequiredException | None = None
         self._two_factor_exception: TwoFactorAuthRequiredException | None = None
+        self._two_factor_completed: bool = False
         self._wait_for_login_task: Task | None = None
 
     @staticmethod
@@ -97,7 +102,7 @@ class XiaomiCloudMapExtractorFlowHandler(ConfigFlow, domain=DOMAIN):
         """Import an entry."""
 
         def session_creator() -> ClientSession:
-            return async_create_clientsession(self.hass)
+            return async_create_clientsession(self.hass, cookie_jar=create_xiaomi_cookie_jar())
 
         data, options = await create_config_entry_data_from_yaml(import_info, session_creator)
         self._async_abort_entries_match({CONF_HOST: import_info[CONF_HOST]})
@@ -147,7 +152,7 @@ class XiaomiCloudMapExtractorFlowHandler(ConfigFlow, domain=DOMAIN):
             self._password = user_input.get(CONF_PASSWORD)
 
             def session_creator() -> ClientSession:
-                return async_create_clientsession(self.hass)
+                return async_create_clientsession(self.hass, cookie_jar=create_xiaomi_cookie_jar())
 
             self._connector = XiaomiCloudConnector(session_creator)
             try:
@@ -186,7 +191,7 @@ class XiaomiCloudMapExtractorFlowHandler(ConfigFlow, domain=DOMAIN):
             if self._connector is None:
 
                 def session_creator() -> ClientSession:
-                    return async_create_clientsession(self.hass)
+                    return async_create_clientsession(self.hass, cookie_jar=create_xiaomi_cookie_jar())
 
                 self._connector = XiaomiCloudConnector(session_creator)
 
@@ -228,9 +233,13 @@ class XiaomiCloudMapExtractorFlowHandler(ConfigFlow, domain=DOMAIN):
             _LOGGER.error(e, exc_info=True)
             return self.async_abort(reason="unknown")
 
-        self._cloud_vacuums = [
-            device for device in devices_raw if "vacuum" in device.spec_type
-        ]
+        self._cloud_vacuums = [device for device in devices_raw if device.is_vacuum()]
+        _LOGGER.debug(
+            "Xiaomi cloud vacuums after filter: %s (from %s devices, spec_with_vacuum=%s)",
+            len(self._cloud_vacuums),
+            len(devices_raw),
+            sum(1 for device in devices_raw if "vacuum" in str(device.spec_type or "").lower()),
+        )
 
         if len(self._cloud_vacuums) == 0:
             return self.async_abort(reason="cloud_no_devices")
@@ -414,12 +423,28 @@ class XiaomiCloudMapExtractorFlowHandler(ConfigFlow, domain=DOMAIN):
     ) -> ConfigFlowResult:
         """Two-factor auth verification step."""
         errors: dict[str, str] = {}
+        if self._two_factor_completed or (
+            self._connector is not None and self._connector.has_cloud_tokens()
+        ):
+            return await self._after_auth()
 
         if user_input is not None:
-            two_factor_code = user_input[CONF_TWO_FACTOR_CODE]
+            two_factor_code = (user_input.get(CONF_TWO_FACTOR_CODE) or "").strip()
             try:
-                await self._connector.continue_login_with_two_factor(two_factor_code, self._two_factor_exception)
+                if two_factor_code:
+                    await self._connector.continue_login_with_two_factor(
+                        two_factor_code, self._two_factor_exception
+                    )
+                else:
+                    await self._connector.continue_login_after_external_two_factor(
+                        self._two_factor_exception
+                    )
+                self._two_factor_completed = True
                 return await self._after_auth()
+            except InvalidTwoFactorCodeException:
+                errors[CONF_TWO_FACTOR_CODE] = "invalid_two_factor"
+            except TwoFactorCompletionException:
+                errors["base"] = "two_factor_failed"
             except TwoFactorAuthRequiredException as e:
                 self._two_factor_exception = e
                 return await self.async_step_auth_two_factor()
@@ -430,16 +455,29 @@ class XiaomiCloudMapExtractorFlowHandler(ConfigFlow, domain=DOMAIN):
                 _LOGGER.error(e, exc_info=True)
                 return self.async_abort(reason="unknown")
 
+        exception = self._two_factor_exception
+        verification_url = exception.url if exception else ""
+        destination = exception.masked_destination if exception else None
+        channel = "email"
+        if exception is not None and exception.flag == IDENTITY_FLAG_PHONE:
+            channel = "phone"
+        if not destination:
+            destination = "your email" if channel == "email" else "your phone"
+
         return self.async_show_form(
             step_id="auth_two_factor",
             data_schema=vol.Schema(
                 {
-                    vol.Required(
+                    vol.Optional(
                         CONF_TWO_FACTOR_CODE
                     ): str
                 }
             ),
             errors=errors,
+            description_placeholders={
+                "verification_url": verification_url,
+                "destination": destination,
+            },
         )
 
     async def _validate_vacuum(self: Self, host: str, token: str, used_map_api: VacuumApi) -> bool:

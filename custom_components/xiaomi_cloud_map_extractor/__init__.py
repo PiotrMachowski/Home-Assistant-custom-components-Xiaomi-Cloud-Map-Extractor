@@ -21,6 +21,7 @@ from vacuum_map_parser_base.config.image_config import ImageConfig, TrimConfig
 from vacuum_map_parser_base.config.size import Sizes, Size
 
 from .connector import XiaomiCloudMapExtractorConnector
+from .connector.xiaomi_cloud.utils import create_xiaomi_cookie_jar
 from .connector.model import XiaomiCloudMapExtractorConnectorConfiguration
 from .connector.vacuums.base.model import VacuumApi
 from .const import (
@@ -50,7 +51,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: XiaomiCloudMapExtractorC
     xcme_configuration = to_configuration(entry)
 
     def session_creator() -> ClientSession:
-        return async_create_clientsession(hass)
+        return async_create_clientsession(hass, cookie_jar=create_xiaomi_cookie_jar())
 
     connector_config = await restore_connector_config(hass, xcme_configuration.mac)
     xcme_connector = XiaomiCloudMapExtractorConnector(session_creator, xcme_configuration, connector_config)

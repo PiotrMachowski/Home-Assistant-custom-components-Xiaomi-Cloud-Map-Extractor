@@ -19,18 +19,30 @@ from aiohttp.client import _RequestOptions, ClientTimeout
 from aiohttp.typedefs import StrOrURL
 from yarl import URL
 
-from .const import AVAILABLE_SERVERS, SERVER_CN
-from .utils import generate_agent, generate_device_id, to_json, generate_nonce, generate_enc_params, decrypt_rc4
+from .const import AVAILABLE_SERVERS, IDENTITY_FLAG_EMAIL, IDENTITY_FLAG_PHONE, SERVER_CN
+from .utils import (
+    create_xiaomi_cookie_jar,
+    decrypt_rc4,
+    generate_agent,
+    generate_device_id,
+    generate_enc_params,
+    generate_nonce,
+    identity_channel_name,
+    to_json,
+)
 from ..utils.exceptions import (
-    TwoFactorAuthRequiredException,
-    InvalidCredentialsException,
-    FailedLoginException,
+    CaptchaRequiredException,
     FailedConnectionException,
-    CaptchaRequiredException
+    FailedLoginException,
+    InvalidCredentialsException,
+    InvalidTwoFactorCodeException,
+    TwoFactorAuthRequiredException,
+    TwoFactorCompletionException,
 )
 from ..utils.dict_operations import path_extractor
 
 _LOGGER = logging.getLogger(__name__)
+_INVALID_TICKET_CODES = {70014, 70016}
 
 
 @dataclass
@@ -76,6 +88,35 @@ class XiaomiCloudDeviceInfo:
     server: str
     home_id: int
     user_id: int
+
+    def is_vacuum(self) -> bool:
+        spec = str(self.spec_type or "").lower()
+        model = str(self.model or "").lower()
+        return "vacuum" in spec or "vacuum" in model
+
+
+def sample_spec_types(devices: list[XiaomiCloudDeviceInfo], limit: int = 8) -> list[str]:
+    samples: list[str] = []
+    seen: set[str] = set()
+    for device in devices:
+        spec = str(device.spec_type or "")
+        if spec in seen:
+            continue
+        seen.add(spec)
+        samples.append(spec[:80])
+        if len(samples) >= limit:
+            break
+    return samples
+
+
+def _device_spec_type(raw_device: dict[str, Any]) -> str:
+    spec = raw_device.get("spec_type")
+    extra = raw_device.get("extra")
+    if not spec and isinstance(extra, dict):
+        spec = extra.get("spec_type")
+    if isinstance(spec, list):
+        return " ".join(str(item) for item in spec if item)
+    return str(spec or "")
 
 
 @dataclass
@@ -143,12 +184,14 @@ class XiaomiCloudConnector:
         self._session_data = None
         self._long_polling_url = None
         self.device_id = generate_device_id()
+        self._identity_ticket_sent = False
 
     async def create_session(self: Self) -> None:
         if self._session_data is not None and self._session_data.session is not None:
             self._session_data.session.detach()
         agent = generate_agent()
         session = self._session_creator()
+        self._ensure_identity_cookie_jar(session)
         cookies = {
             "sdkVerdion": "accountsdk-18.8.15",
             "deviceId": self.device_id
@@ -158,6 +201,7 @@ class XiaomiCloudConnector:
         headers = {"User-Agent": agent, "Content-Type": "application/x-www-form-urlencoded"}
 
         self._session_data = XiaomiCloudSessionData(session, headers)
+        self._identity_ticket_sent = False
 
     async def login_with_credentials(self: Self, username: str, password: str) -> str | None:
         self._username = username
@@ -198,7 +242,12 @@ class XiaomiCloudConnector:
         _LOGGER.debug("Xiaomi cloud login - step 1 sign missing")
         return ""
 
-    async def _login_with_credentials_step_2(self: Self, sign: str, captcha_code: str | None = None) -> str:
+    async def _login_with_credentials_step_2(
+        self: Self,
+        sign: str,
+        captcha_code: str | None = None,
+        start_identity: bool = True,
+    ) -> str:
         _LOGGER.debug("Xiaomi cloud login - step 2")
         url = "https://account.xiaomi.com/pass/serviceLoginAuth2"
         params = {
@@ -232,12 +281,21 @@ class XiaomiCloudConnector:
                 return location
             else:
                 if (two_factor_url := response_json.get("notificationUrl", None)) is not None:
+                    two_factor_url = self._absolutize_account_url(two_factor_url)
                     _LOGGER.warning(
                         "Additional authentication required. " +
                         "Open following URL using device that has the same public IP, " +
                         "as your Home Assistant instance: %s ",
                         two_factor_url)
-                    await self._raise_two_factor_exception(two_factor_url)
+                    if start_identity:
+                        await self._raise_two_factor_exception(two_factor_url)
+                    context = parse_qs(urlparse(two_factor_url).query).get("context", [""])[0]
+                    raise TwoFactorAuthRequiredException(
+                        url=two_factor_url,
+                        headers=dict(self._session_data.headers),
+                        context=context,
+                        locale=self._identity_locale(two_factor_url),
+                    )
                 elif (captcha_url := response_json.get("captchaUrl", None)) is not None:
                     self._sign = sign
                     if captcha_url.startswith("/"):
@@ -350,149 +408,525 @@ class XiaomiCloudConnector:
         _LOGGER.debug("Logged in.")
         return self._session_data.serviceToken
 
-    async def _raise_two_factor_exception(self, notification_url: str) -> None:
-        """
-        Begins the 2FA email flow by starting the process and raising TwoFactorAuthRequiredException
-        with data needed to continue the authentication.
-        """
-        agent = generate_agent()
-        # 1) Open notificationUrl (authStart)
-        headers = {
-            "User-Agent": agent,
-            "Content-Type": "application/x-www-form-urlencoded"
-        }
-        _LOGGER.debug("Opening notificationUrl (authStart): %s", notification_url)
-        # self._log_cookies("before authStart")  # Method not implemented
-        r = await self._session_data.get(notification_url, headers=headers)
-        _LOGGER.debug("authStart final URL: %s status=%s", r.url, r.status)
-
-        # 2) Fetch identity options (list)
-        context = parse_qs(urlparse(notification_url).query)["context"][0]
-        list_params = {
-            "sid": "xiaomiio",
-            "context": context,
-            "_locale": "en_US"
-        }
-        _LOGGER.debug("GET /identity/list params=%s", list_params)
-        # self._log_cookies("before identity/list")  # Method not implemented
-        r = await self._session_data.get("https://account.xiaomi.com/identity/list", params=list_params, headers=headers)
-        _LOGGER.debug("identity/list status=%s", r.status)
-        # self._log_cookies("after identity/list")  # Method not implemented
-
-        # 3) Request email ticket
-        send_params = {
-            "_dc": str(int(time.time() * 1000)),
-            "sid": "xiaomiio",
-            "context": list_params["context"],
-            "mask": "0",
-            "_locale": "en_US"
-        }
-        send_data = {
-            "retry": "0",
-            "icode": "",
-            "_json": "true",
-            "ick": ""  # Cookie access would need proper implementation
-        }
-        _LOGGER.debug("sendEmailTicket POST url=https://account.xiaomi.com/identity/auth/sendEmailTicket params=%s", send_params)
-        _LOGGER.debug("sendEmailTicket data=%s", send_data)
-        # self._log_cookies("before sendEmailTicket")  # Method not implemented
-        r = await self._session_data.post("https://account.xiaomi.com/identity/auth/sendEmailTicket",
-                                          params=send_params, data=send_data, headers=headers)
-        # self._log_cookies("after sendEmailTicket")  # Method not implemented
+    async def _read_account_json(self, response: ClientResponse) -> dict[str, Any]:
         try:
-            jr = await r.json()
+            text = await response.text()
         except Exception:
-            jr = {}
-        _LOGGER.debug("sendEmailTicket response status=%s json=%s", r.status, jr)
+            return {}
+        if not text:
+            return {}
+        try:
+            parsed = to_json(text)
+        except Exception:
+            _LOGGER.debug(
+                "Account response was not JSON (http=%s, length=%s)",
+                getattr(response, "status", None),
+                len(text),
+            )
+            return {}
+        return parsed if isinstance(parsed, dict) else {}
 
-        # 4) Ask user for the email code and verify
-        _LOGGER.debug("Raising TwoFactorAuthRequiredException with url=%s, context=%s", notification_url, context)
+    def _cookie_from_response(self, response: ClientResponse, name: str) -> str:
+        try:
+            cookies = getattr(response, "cookies", None)
+            if cookies is None:
+                return ""
+            cookie = cookies.get(name)
+            if cookie is None:
+                return ""
+            value = getattr(cookie, "value", cookie)
+            return str(value) if value else ""
+        except Exception:
+            return ""
+
+    def _cookie_names(self) -> list[str]:
+        try:
+            names = {getattr(cookie, "key", "") for cookie in self._session_data.session.cookie_jar}
+            return sorted(name for name in names if name)
+        except Exception:
+            return []
+
+    @staticmethod
+    def _response_cookie_names(response: ClientResponse) -> list[str]:
+        try:
+            cookies = getattr(response, "cookies", None)
+            if cookies is None:
+                return []
+            if hasattr(cookies, "keys"):
+                return sorted(str(name) for name in cookies.keys())
+            stored = getattr(cookies, "_cookies", None)
+            if isinstance(stored, dict):
+                return sorted(str(name) for name in stored)
+            return []
+        except Exception:
+            return []
+
+    def _identity_request_cookies(
+        self,
+        identity_session: str | None = None,
+        *,
+        include_ick: bool = True,
+    ) -> dict[str, str]:
+        cookies: dict[str, str] = {}
+        session_value = identity_session or self._cookie_value("identity_session")
+        if session_value:
+            cookies["identity_session"] = session_value
+        if include_ick:
+            ick = self._cookie_value("ick")
+            if ick:
+                cookies["ick"] = ick
+            u_locale = self._cookie_value("uLocale")
+            if u_locale:
+                cookies["uLocale"] = u_locale
+        return cookies
+
+    def _remember_identity_session(self, identity_session: str) -> None:
+        try:
+            self._session_data.session.cookie_jar.update_cookies(
+                {"identity_session": identity_session},
+                URL("https://account.xiaomi.com/identity/"),
+            )
+        except Exception as err:
+            _LOGGER.debug(
+                "Unable to store identity_session cookie on jar: %s",
+                type(err).__name__,
+            )
+
+    def _url_path(self, url: str | None) -> str:
+        return urlparse(str(url or "")).path or str(url or "")
+
+    async def _identity_request(
+        self,
+        method: str,
+        url: str,
+        *,
+        identity_session: str | None = None,
+        params: dict[str, Any] | None = None,
+        data: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        allow_redirects: bool = True,
+        include_ick: bool = True,
+    ) -> tuple[ClientResponse, dict[str, Any]]:
+        cookies = self._identity_request_cookies(identity_session, include_ick=include_ick)
+        path = self._url_path(url)
+        _LOGGER.debug(
+            "Xiaomi identity request %s %s param_keys=%s data_keys=%s extra_cookie_names=%s",
+            method,
+            path,
+            sorted((params or {}).keys()),
+            sorted((data or {}).keys()),
+            sorted(cookies.keys()),
+        )
+        kwargs: dict[str, Any] = {
+            "headers": headers or {},
+            "cookies": cookies,
+            "allow_redirects": allow_redirects,
+        }
+        if params:
+            kwargs["params"] = params
+        if method.upper() == "POST":
+            kwargs["data"] = data or {}
+            response = await self._session_data.post(url, **kwargs)
+        else:
+            response = await self._session_data.get(url, **kwargs)
+        parsed = await self._read_account_json(response)
+        location_header = response.headers.get("Location") if response.headers else None
+        _LOGGER.debug(
+            "Xiaomi identity response %s %s: http=%s json_code=%s flag=%s options=%s location=%s set_cookie_names=%s jar_cookie_names=%s",
+            method,
+            self._url_path(str(getattr(response, "url", url) or url)),
+            getattr(response, "status", None),
+            parsed.get("code") if parsed else None,
+            parsed.get("flag") if parsed else None,
+            parsed.get("options") if parsed else None,
+            bool((parsed or {}).get("location") or location_header),
+            self._response_cookie_names(response),
+            self._cookie_names(),
+        )
+        return response, parsed
+
+    def _cookie_value(self, name: str, url: str = "https://account.xiaomi.com/identity/") -> str:
+        try:
+            cookie = self._session_data.session.cookie_jar.filter_cookies(url).get(name)
+            if cookie:
+                return cookie.value
+        except Exception:
+            pass
+        try:
+            for cookie in self._session_data.session.cookie_jar:
+                if getattr(cookie, "key", None) == name:
+                    return cookie.value
+        except Exception:
+            return ""
+        return ""
+
+    def _identity_locale(self, notification_url: str | None = None) -> str:
+        if notification_url:
+            locale = parse_qs(urlparse(notification_url).query).get("_locale", [None])[0]
+            if locale:
+                return locale
+        return self._locale or "en_US"
+
+    @staticmethod
+    def _ensure_identity_cookie_jar(session: ClientSession) -> None:
+        jar = getattr(session, "cookie_jar", None)
+        if jar is None:
+            return
+        unsafe = getattr(jar, "_unsafe", None)
+        quote_cookie = getattr(jar, "_quote_cookie", None)
+        if unsafe is True and quote_cookie is False:
+            return
+        if not hasattr(session, "_cookie_jar"):
+            return
+        replacement = create_xiaomi_cookie_jar()
+        try:
+            for cookie in jar:
+                replacement.update_cookies({cookie.key: cookie.value})
+        except Exception:
+            pass
+        session._cookie_jar = replacement  # noqa: SLF001
+
+    @staticmethod
+    def _absolutize_account_url(url: str | None) -> str | None:
+        if not url:
+            return url
+        if url.startswith("/"):
+            return "https://account.xiaomi.com" + url
+        return url
+
+    @staticmethod
+    def _select_identity_flag(list_json: dict[str, Any]) -> int:
+        options = list_json.get("options") or []
+        if not isinstance(options, list):
+            options = []
+        supported = [option for option in options if option in (IDENTITY_FLAG_PHONE, IDENTITY_FLAG_EMAIL)]
+        preferred = list_json.get("flag")
+        if preferred in supported:
+            return preferred
+        if IDENTITY_FLAG_EMAIL in supported:
+            return IDENTITY_FLAG_EMAIL
+        if supported:
+            return supported[0]
+        if preferred in (IDENTITY_FLAG_PHONE, IDENTITY_FLAG_EMAIL):
+            return preferred
+        return IDENTITY_FLAG_EMAIL
+
+    async def _raise_two_factor_exception(self, notification_url: str) -> None:
+        """Start Xiaomi identity 2FA and raise with data needed to continue.
+
+        Sequence matches Xiaomi Miot Auto's current xiaomi_cloud login:
+        GET authStart → GET /identity/list (captures identity_session) →
+        GET /identity/auth/verify{Channel}?_flag=&_json=true (binds channel,
+        does not send the code) → POST /identity/auth/send{Channel}Ticket
+        (this is what emails/SMS the ticket). identity_session is attached
+        explicitly on every identity call after list.
+        """
+        headers = dict(self._session_data.headers)
+        locale = self._identity_locale(notification_url)
+        parsed_url = urlparse(notification_url)
+        query = {key: values[0] for key, values in parse_qs(parsed_url.query).items() if values}
+        context = query.get("context", "")
+        identity_session = self._cookie_value("identity_session")
+
+        await self._identity_request("GET", notification_url, headers=headers)
+
+        list_url = parsed_url._replace(path="/identity/list").geturl()
+        list_response, list_json = await self._identity_request(
+            "GET",
+            list_url,
+            headers=headers,
+        )
+        identity_session = (
+            self._cookie_from_response(list_response, "identity_session")
+            or self._cookie_value("identity_session")
+            or identity_session
+        )
+        if identity_session:
+            self._remember_identity_session(identity_session)
+
+        flag = self._select_identity_flag(list_json)
+        channel = identity_channel_name(flag)
+        _LOGGER.debug(
+            "Xiaomi identity selected channel=%s flag=%s identity_session=%s",
+            channel,
+            flag,
+            "present" if identity_session else "missing",
+        )
+        masked = list_json.get("maskedEmail") or list_json.get("maskedPhone") or list_json.get("maskedUserId")
+
+        if channel:
+            _probe_response, probe_json = await self._identity_request(
+                "GET",
+                f"https://account.xiaomi.com/identity/auth/verify{channel}",
+                identity_session=identity_session,
+                params={"_flag": str(flag), "_json": "true"},
+                headers=headers,
+                include_ick=False,
+            )
+            if isinstance(probe_json, dict) and probe_json.get("code") == 0:
+                masked = (
+                    probe_json.get("maskedEmail")
+                    or probe_json.get("maskedPhone")
+                    or masked
+                )
+                send_json = await self._send_identity_ticket(
+                    channel, flag, headers, identity_session=identity_session
+                )
+                if send_json:
+                    masked = (
+                        send_json.get("maskedEmail")
+                        or send_json.get("maskedPhone")
+                        or masked
+                    )
+            else:
+                _LOGGER.warning(
+                    "Xiaomi identity verify%s probe did not succeed (code=%s); not sending a ticket",
+                    channel,
+                    probe_json.get("code") if isinstance(probe_json, dict) else None,
+                )
+
         raise TwoFactorAuthRequiredException(
             url=notification_url,
             headers=headers,
-            context=context
+            context=context,
+            flag=flag,
+            masked_destination=str(masked) if masked else None,
+            locale=locale,
+            identity_session=identity_session or None,
+            ticket_sent=self._identity_ticket_sent,
         )
 
-    async def continue_login_with_two_factor(self, code: str, exception: TwoFactorAuthRequiredException) -> bool:
-        """Continues the 2FA email flow with the provided verification code."""
-        headers = exception.headers
-        context = exception.context
+    async def _send_identity_ticket(
+        self,
+        channel: str,
+        flag: int,
+        headers: dict[str, str],
+        *,
+        identity_session: str | None = None,
+        captcha_code: str = "",
+    ) -> dict[str, Any] | None:
+        if self._identity_ticket_sent and not captcha_code:
+            _LOGGER.debug("Skipping send%sTicket; ticket already sent this session", channel)
+            return None
+        _response, parsed = await self._identity_request(
+            "POST",
+            f"https://account.xiaomi.com/identity/auth/send{channel}Ticket",
+            identity_session=identity_session,
+            params={"_dc": str(int(time.time() * 1000))},
+            data={
+                "_flag": str(flag),
+                "retry": "0",
+                "_json": "true",
+                "icode": captcha_code,
+            },
+            headers=headers,
+            include_ick=True,
+        )
+        if parsed.get("code") == 0:
+            self._identity_ticket_sent = True
+            _LOGGER.info("Xiaomi identity ticket requested via send%sTicket", channel)
+            return parsed
+        _LOGGER.warning(
+            "send%sTicket did not succeed (code=%s). User can still open the identity URL.",
+            channel,
+            parsed.get("code"),
+        )
+        return parsed or None
 
-        # Some endpoints are picky about Referer/Origin
-        headers.setdefault("Referer", "https://account.xiaomi.com/identity/auth/sendEmailTicket")
+    def has_cloud_tokens(self) -> bool:
+        if self._session_data is None:
+            return False
+        if self._session_data.serviceToken:
+            return True
+        return bool(self._cookie_value("passToken", "https://account.xiaomi.com/"))
+
+    async def continue_login_with_two_factor(self, code: str, exception: TwoFactorAuthRequiredException) -> bool:
+        """Complete identity 2FA with the email/SMS ticket from Xiaomi."""
+        headers = dict(exception.headers or self._session_data.headers)
+        context = exception.context
+        flag = exception.flag or IDENTITY_FLAG_EMAIL
+        channel = identity_channel_name(flag)
+        locale = exception.locale or self._identity_locale(exception.url)
+        if self.has_cloud_tokens():
+            _LOGGER.debug(
+                "Skipping verify%s; cloud session already present (serviceToken/passToken).",
+                channel,
+            )
+            return True
+        ticket_sent = exception.ticket_sent or self._identity_ticket_sent
+        if not ticket_sent:
+            _LOGGER.error("Refusing verify%s; no identity ticket was sent in this session", channel)
+            raise TwoFactorCompletionException()
+        identity_session = exception.identity_session or self._cookie_value("identity_session")
+        if identity_session:
+            self._remember_identity_session(identity_session)
+
+        headers.setdefault("Referer", f"https://account.xiaomi.com/identity/auth/verify{channel}")
         headers.setdefault("Origin", "https://account.xiaomi.com")
 
-        # Grab 'ick' cookie if present – Xiaomi often validates it with the code
-        try:
-            ick_cookie = self._session_data.session.cookie_jar.filter_cookies(
-                "https://account.xiaomi.com"
-            ).get("ick")
-            ick_value = ick_cookie.value if ick_cookie else ""
-        except Exception:
-            ick_value = ""
+        r, parsed = await self._identity_request(
+            "POST",
+            f"https://account.xiaomi.com/identity/auth/verify{channel}",
+            identity_session=identity_session,
+            params={"_dc": str(int(time.time() * 1000))},
+            data={
+                "_flag": str(flag),
+                "ticket": code,
+                "trust": "false",
+                "_json": "true",
+            },
+            headers=headers,
+            allow_redirects=False,
+            include_ick=False,
+        )
+        if r.status not in (200, 301, 302, 303):
+            _LOGGER.error("verify%s failed: status=%s", channel, r.status)
+            raise TwoFactorCompletionException()
 
-        verify_params = {
-            "_flag": "8",
-            "_json": "true",
-            "sid": "xiaomiio",
-            "context": context,
-            "mask": "0",
-            "_locale": "en_US"
-        }
-        verify_data = {
-            "_flag": "8",
-            "ticket": code,
-            "trust": "false",
-            "_json": "true",
-            "ick": ick_value
-        }
-        # self._log_cookies("before verifyEmail")  # Method not implemented
-        r = await self._session_data.post("https://account.xiaomi.com/identity/auth/verifyEmail",
-                                          params=verify_params, data=verify_data, headers=headers)
-        # self._log_cookies("after verifyEmail")  # Method not implemented
-        if r.status != 200:
-            _LOGGER.error("verifyEmail failed: status=%s body=%s", r.status, (await r.text())[:500])
-            return False
-
-        finish_loc = None
-        try:
-            jr = await r.json()
-            _LOGGER.debug("verifyEmail response status=%s json=%s", r.status, jr)
-            finish_loc = jr.get("location")
-        except Exception:
-            # Non-JSON or empty; try to extract from headers or body
-            _LOGGER.debug("verifyEmail returned non-JSON, attempting fallback extraction.")
-            finish_loc = r.headers.get("Location")
-            text = await r.text()
-            if not finish_loc and text:
-                m = re.search(r'https://account\.xiaomi\.com/identity/result/check\?[^"\']+', text)
-                if m:
-                    finish_loc = m.group(0)
-
-        # Fallback: directly hit result/check using existing identity_session/context
+        finish_loc = await self._extract_finish_location(r, parsed, context, headers, locale)
         if not finish_loc:
-            _LOGGER.debug("Using fallback call to /identity/result/check")
-            r0 = await self._session_data.get(
-                "https://account.xiaomi.com/identity/result/check",
-                params={"sid": "xiaomiio", "context": context, "_locale": "en_US"},
-                headers=headers,
-                allow_redirects=False
+            _LOGGER.error(
+                "Unable to determine finish location after verify%s: code=%s",
+                channel,
+                parsed.get("code") if parsed else None,
             )
-            _LOGGER.debug("result/check (fallback) status=%s hop-> %s", r0.status, r0.headers.get("Location"))
-            if r0.status in (301, 302) and r0.headers.get("Location"):
-                finish_loc = r0.url if "serviceLoginAuth2/end" in str(r0.url) else r0.headers["Location"]
+            if parsed.get("code") == 2:
+                # Xiaomi is asking for a different identity option, not a mistyped ticket.
+                raise TwoFactorCompletionException()
+            if parsed.get("code") in _INVALID_TICKET_CODES or parsed.get("code") not in (0, None):
+                if self.has_cloud_tokens():
+                    _LOGGER.debug(
+                        "verify%s code=%s but cloud session already present; treating as success",
+                        channel,
+                        parsed.get("code"),
+                    )
+                    return True
+                # Browser verification consumes the HA-side ticket (70014). Try finishing
+                # without verifyEmail before treating the code as mistyped.
+                if await self._complete_if_already_verified(exception):
+                    return True
+                raise InvalidTwoFactorCodeException()
+            raise TwoFactorCompletionException()
 
-        if not finish_loc:
-            _LOGGER.error("Unable to determine finish location after verifyEmail.")
+        if not await self._complete_two_factor_session(finish_loc, headers):
+            raise TwoFactorCompletionException()
+        return True
+
+    async def continue_login_after_external_two_factor(
+        self, exception: TwoFactorAuthRequiredException
+    ) -> bool:
+        """Finish login after the user completed verification in a browser.
+
+        Browser cookies are not shared with Home Assistant. Skip verifyEmail (the HA
+        ticket is often already consumed) and finish via result/check, passToken, or a
+        password login from the same public IP.
+        """
+        if await self._complete_if_already_verified(exception):
+            return True
+        raise TwoFactorCompletionException()
+
+    async def _complete_if_already_verified(
+        self, exception: TwoFactorAuthRequiredException
+    ) -> bool:
+        headers = dict(exception.headers or self._session_data.headers)
+        headers.setdefault("Origin", "https://account.xiaomi.com")
+        locale = exception.locale or self._identity_locale(exception.url)
+        finish_loc = await self._extract_finish_location(
+            None, {"code": 0}, exception.context, headers, locale
+        )
+        if finish_loc and await self._complete_two_factor_session(finish_loc, headers):
+            return True
+        if await self._refresh_session_from_pass_token():
+            return True
+        if await self._try_password_login_without_new_identity():
+            return True
+        return False
+
+    async def _try_password_login_without_new_identity(self) -> bool:
+        """Retry username/password login after same-IP browser verification."""
+        if not self._username or not self._password:
             return False
+        try:
+            sign = await self._login_with_credentials_step_1()
+            location = (
+                sign
+                if sign.startswith("http")
+                else await self._login_with_credentials_step_2(sign, start_identity=False)
+            )
+            await self._login_with_credentials_step_3(location)
+        except (
+            TwoFactorAuthRequiredException,
+            CaptchaRequiredException,
+            InvalidCredentialsException,
+            FailedLoginException,
+        ):
+            _LOGGER.debug("Password re-login after identity still requires extra verification.")
+            return False
+        except Exception:
+            _LOGGER.debug("Password re-login after identity failed.", exc_info=True)
+            return False
+        return bool(self._session_data.serviceToken)
 
-        # self._log_cookies("before finish_2fa chain")  # Method not implemented
+    async def _extract_finish_location(
+        self,
+        response: ClientResponse | None,
+        parsed: dict[str, Any],
+        context: str,
+        headers: dict[str, str],
+        locale: str | None = None,
+    ) -> str | None:
+        finish_loc = self._absolutize_account_url(parsed.get("location") if parsed else None)
+        if not finish_loc and response is not None:
+            finish_loc = self._absolutize_account_url(response.headers.get("Location"))
+            if not finish_loc and not parsed:
+                try:
+                    text = await response.text()
+                except Exception:
+                    text = ""
+                if text:
+                    match = re.search(
+                        r'https://account\.xiaomi\.com/identity/result/check\?[^"\']+',
+                        text,
+                    )
+                    if match:
+                        finish_loc = match.group(0)
 
-        # First hop: GET identity/result/check (do NOT follow redirects to inspect Location)
+        # result/check only helps once identity verification actually succeeded.
+        if not finish_loc and parsed.get("code") in (0, None):
+            r0, _ = await self._identity_request(
+                "GET",
+                "https://account.xiaomi.com/identity/result/check",
+                params={
+                    "sid": "xiaomiio",
+                    "context": context,
+                    "_locale": locale or self._locale or "en_US",
+                },
+                headers=headers,
+                allow_redirects=False,
+                include_ick=False,
+            )
+            if r0.status in (301, 302, 303) and r0.headers.get("Location"):
+                location = r0.headers["Location"]
+                finish_loc = str(r0.url) if "serviceLoginAuth2/end" in str(r0.url) else location
+        return self._absolutize_account_url(finish_loc)
+
+    async def _complete_two_factor_session(self, finish_loc: str, headers: dict[str, str]) -> bool:
+        if await self._follow_identity_finish_location(finish_loc, headers):
+            return True
+        if await self._refresh_session_from_pass_token():
+            return True
+        return False
+
+    async def _follow_identity_finish_location(self, finish_loc: str, headers: dict[str, str]) -> bool:
         if "identity/result/check" in finish_loc:
-            r = await self._session_data.get(finish_loc, headers=headers, allow_redirects=False)
-            _LOGGER.debug("result/check status=%s hop-> %s", r.status, r.headers.get("Location"))
-            end_url = r.headers.get("Location")
+            r, _ = await self._identity_request(
+                "GET",
+                finish_loc,
+                headers=headers,
+                allow_redirects=False,
+                include_ick=False,
+            )
+            end_url = self._absolutize_account_url(r.headers.get("Location"))
         else:
             end_url = finish_loc
 
@@ -500,15 +934,14 @@ class XiaomiCloudConnector:
             _LOGGER.error("Could not find Auth2/end URL in finish chain.")
             return False
 
-        # 6) Call Auth2/end WITHOUT redirects to capture 'extension-pragma' header containing ssecurity
         r = await self._session_data.get(end_url, headers=headers, allow_redirects=False)
         _LOGGER.debug("Auth2/end status=%s", r.status)
         text = await r.text()
-        _LOGGER.debug("Auth2/end body(trunc)=%s", text[:200])
-        # Some servers return 200 first (HTML 'Tips' page), then 302 on next call.
+        _LOGGER.debug("Auth2/end body length=%s", len(text))
         if r.status == 200 and "Xiaomi Account - Tips" in text:
             r = await self._session_data.get(end_url, headers=headers, allow_redirects=False)
             _LOGGER.debug("Auth2/end(second) status=%s", r.status)
+            text = await r.text()
 
         ext_prag = r.headers.get("extension-pragma")
         if ext_prag:
@@ -516,80 +949,99 @@ class XiaomiCloudConnector:
                 ep_json = json.loads(ext_prag)
                 ssec = ep_json.get("ssecurity")
                 psec = ep_json.get("psecurity")
-                _LOGGER.debug("extension-pragma present. ssecurity=%s psecurity=%s", ssec, psec)
+                _LOGGER.debug(
+                    "extension-pragma present. ssecurity=%s psecurity=%s",
+                    bool(ssec),
+                    bool(psec),
+                )
                 if ssec:
                     self._session_data.ssecurity = ssec
             except Exception as e:
                 _LOGGER.debug("Failed to parse extension-pragma: %s", e)
 
-        if not self._session_data.ssecurity:
-            _LOGGER.error("extension-pragma header missing ssecurity; cannot continue.")
-            return False
-
-        # 7) Find STS redirect and visit it (to set serviceToken cookie)
         sts_url = r.headers.get("Location")
-        if not sts_url:
-            text = await r.text()
-            if text:
-                idx = text.find("https://sts.api.io.mi.com/sts")
-                if idx != -1:
-                    end = text.find('"', idx)
-                    if end == -1:
-                        end = idx + 300
-                    sts_url = text[idx:end]
-        if not sts_url:
-            _LOGGER.error("Auth2/end did not provide STS redirect.")
-            return False
+        if not sts_url and text:
+            idx = text.find("https://sts.api.io.mi.com/sts")
+            if idx != -1:
+                end = text.find('"', idx)
+                if end == -1:
+                    end = idx + 300
+                sts_url = text[idx:end]
 
-        r = await self._session_data.get(sts_url, headers=headers, allow_redirects=True)
-        _LOGGER.debug("STS final URL: %s status=%s", r.url, r.status)
-        # self._log_cookies("after STS")  # Method not implemented
-        if r.status != 200:
-            text = await r.text()
-            _LOGGER.error("STS did not complete: status=%s body=%s", r.status, text[:200])
-            return False
+        if sts_url:
+            r = await self._session_data.get(sts_url, headers=headers, allow_redirects=True)
+            _LOGGER.debug("STS status=%s", r.status)
+            if r.status == 200:
+                try:
+                    sts_cookies = self._session_data.session.cookie_jar.filter_cookies(str(r.url))
+                    service_token = sts_cookies.get("serviceToken")
+                    if service_token:
+                        self._session_data.serviceToken = service_token.value
+                except BaseException:
+                    pass
+                await r.text()
 
-        # Extract serviceToken from cookie jar (use full URL for aiohttp CookieJar)
-        try:
-            sts_cookies = self._session_data.session.cookie_jar.filter_cookies(str(r.url))
-            service_token = sts_cookies.get("serviceToken")
-            if service_token:
-                self._session_data.serviceToken = service_token.value
-        except BaseException:
-            pass
-        found = bool(self._session_data.serviceToken)
-        text = await r.text()
-        _LOGGER.debug("STS body (trunc)=%s", text[:20])
-        if not found:
-            _LOGGER.error("Could not parse serviceToken; cannot complete login.")
-            return False
-        _LOGGER.debug("STS did not return JSON; assuming 'ok' style response and relying on cookies.")
-        _LOGGER.debug("extract_service_token: found=%s", found)
+        self._apply_identity_cookies_to_session()
+        if self._session_data.ssecurity and self._session_data.serviceToken:
+            self._ensure_session_expiration()
+            return True
+        _LOGGER.debug(
+            "Identity finish chain incomplete (ssecurity=%s serviceToken=%s); will try serviceLogin.",
+            bool(self._session_data.ssecurity),
+            bool(self._session_data.serviceToken),
+        )
+        return False
 
-        # Mirror serviceToken to API domains expected by Mi Cloud
-        # self.install_service_token_cookies(self._serviceToken)  # Method not implemented
+    async def _refresh_session_from_pass_token(self) -> bool:
+        """After identity cookies are set, serviceLogin yields ssecurity without re-submitting the password."""
+        url = "https://account.xiaomi.com/pass/serviceLogin?sid=xiaomiio&_json=true"
+        response = await self._session_data.get(url)
+        data = await self._read_account_json(response)
+        _LOGGER.debug("serviceLogin after identity: %s", {k: data.get(k) for k in ("code", "location", "userId")})
+        if data.get("ssecurity"):
+            self._session_data.ssecurity = data["ssecurity"]
+        if data.get("userId"):
+            self._session_data.userId = data["userId"]
+        if data.get("cUserId"):
+            self._session_data.cUserId = data["cUserId"]
+        location = data.get("location")
+        if location:
+            try:
+                await self._login_with_credentials_step_3(location)
+            except InvalidCredentialsException:
+                _LOGGER.debug("STS after identity serviceLogin failed.")
+                return False
+        self._apply_identity_cookies_to_session()
+        if self._session_data.ssecurity and self._session_data.serviceToken:
+            self._ensure_session_expiration()
+            return True
+        return False
 
-        # Update ids from cookies if available
+    def _apply_identity_cookies_to_session(self) -> None:
         user_id_cookie = self._session_data.session.cookie_jar.filter_cookies(
             "https://account.xiaomi.com"
         ).get("userId") or self._session_data.session.cookie_jar.filter_cookies(
             "https://sts.api.io.mi.com"
-        ).get(
-            "userId"
-        )
+        ).get("userId")
         if user_id_cookie:
             self._session_data.userId = user_id_cookie.value
 
-        cuserId_cookie = self._session_data.session.cookie_jar.filter_cookies(
+        cuser_id_cookie = self._session_data.session.cookie_jar.filter_cookies(
             "https://account.xiaomi.com"
         ).get("cUserId") or self._session_data.session.cookie_jar.filter_cookies(
             "https://sts.api.io.mi.com"
-        ).get(
-            "cUserId"
-        )
-        if cuserId_cookie:
-            self._session_data.cUserId = cuserId_cookie.value
+        ).get("cUserId")
+        if cuser_id_cookie:
+            self._session_data.cUserId = cuser_id_cookie.value
 
+        if not self._session_data.serviceToken:
+            for url in ("https://sts.api.io.mi.com", "https://account.xiaomi.com"):
+                token_cookie = self._session_data.session.cookie_jar.filter_cookies(url).get("serviceToken")
+                if token_cookie:
+                    self._session_data.serviceToken = token_cookie.value
+                    break
+
+    def _ensure_session_expiration(self) -> None:
         max_age = next(
             (
                 int(cookie.get("max-age", 0))
@@ -609,11 +1061,7 @@ class XiaomiCloudConnector:
             ) - int(datetime.datetime.now().timestamp())
         if max_age <= 0:
             max_age = 20 * 24 * 60 * 60
-        self._session_data.expiration = datetime.datetime.now() + datetime.timedelta(
-            seconds=max_age
-        )
-
-        return True
+        self._session_data.expiration = datetime.datetime.now() + datetime.timedelta(seconds=max_age)
 
     def is_authenticated(self: Self) -> bool:
         return self._session_data is not None and self._session_data.is_authenticated()
@@ -687,7 +1135,7 @@ class XiaomiCloudConnector:
                 name=device["name"],
                 model=device["model"],
                 token=device.get("token", ""),
-                spec_type=device.get("spec_type", ""),
+                spec_type=_device_spec_type(device),
                 local_ip=device.get("localip", None),
                 mac=device.get("mac", None),
                 server=server,
@@ -701,13 +1149,31 @@ class XiaomiCloudConnector:
         countries_to_check = AVAILABLE_SERVERS if server is None else [server]
         device_coro_list = [self._get_devices_from_server(server) for server in countries_to_check]
         device_lists = await asyncio.gather(*device_coro_list)
-        return [device for device_list in device_lists for device in device_list]
+        devices = [device for device_list in device_lists for device in device_list]
+        _LOGGER.debug(
+            "Xiaomi cloud discovery total_devices=%s spec_with_vacuum=%s model_with_vacuum=%s matched_vacuums=%s sample_spec_types=%s",
+            len(devices),
+            sum(1 for device in devices if "vacuum" in str(device.spec_type or "").lower()),
+            sum(1 for device in devices if "vacuum" in str(device.model or "").lower()),
+            sum(1 for device in devices if device.is_vacuum()),
+            sample_spec_types(devices),
+        )
+        return devices
 
     async def _get_devices_from_server(self: Self, server: str) -> list[XiaomiCloudDeviceInfo]:
         homes = await self._get_homes(server)
         device_coro_list = [self._get_devices_from_home(server, home.home_id, home.owner) for home in homes]
         device_lists = await asyncio.gather(*device_coro_list)
-        return [device for device_list in device_lists for device in device_list]
+        devices = [device for device_list in device_lists for device in device_list]
+        _LOGGER.debug(
+            "Xiaomi cloud discovery server=%s homes=%s devices=%s spec_with_vacuum=%s sample_spec_types=%s",
+            server,
+            len(homes),
+            len(devices),
+            sum(1 for device in devices if "vacuum" in str(device.spec_type or "").lower()),
+            sample_spec_types(devices),
+        )
+        return devices
 
     async def get_device_details(self: Self, device_id: str, server: Optional[str] = None) -> XiaomiCloudDeviceInfo | None:
         devices = await self.get_devices(server)

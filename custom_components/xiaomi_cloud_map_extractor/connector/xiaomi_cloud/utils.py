@@ -5,7 +5,15 @@ import json
 import os
 import random
 
+from aiohttp import CookieJar
 from Crypto.Cipher import ARC4
+
+from .const import IDENTITY_FLAG_PHONE
+
+
+def create_xiaomi_cookie_jar() -> CookieJar:
+    """Store Xiaomi identity cookies (Path=/identity) without quoting values."""
+    return CookieJar(unsafe=True, quote_cookie=False)
 
 
 def generate_nonce(millis: int):
@@ -56,6 +64,10 @@ def generate_enc_params(url: str, method: str, signed_nonce: str, nonce: str, pa
 
 def to_json(response_text: str) -> any:
     return json.loads(response_text.replace("&&&START&&&", ""))
+
+
+def identity_channel_name(flag: int) -> str:
+    return "Phone" if flag == IDENTITY_FLAG_PHONE else "Email"
 
 
 def encrypt_rc4(password: str, payload: str) -> str:

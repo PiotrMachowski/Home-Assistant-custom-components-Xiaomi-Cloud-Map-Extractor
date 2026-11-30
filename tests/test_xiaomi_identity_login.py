@@ -199,6 +199,7 @@ def _list_response(
 def _two_factor_exception(
     flag: int = IDENTITY_FLAG_EMAIL,
     identity_session: str | None = "identity-session-value",
+    ticket_sent: bool = True,
 ) -> TwoFactorAuthRequiredException:
     return TwoFactorAuthRequiredException(
         url="https://account.xiaomi.com/fe/service/identity/authStart?sid=xiaomiio&context=ctx1",
@@ -207,6 +208,7 @@ def _two_factor_exception(
         flag=flag,
         masked_destination="a***@example.com",
         identity_session=identity_session,
+        ticket_sent=ticket_sent,
     )
 
 
@@ -390,6 +392,8 @@ class TwoFactorLoginTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(raised.exception.flag, IDENTITY_FLAG_EMAIL)
         self.assertEqual(raised.exception.masked_destination, "a***@example.com")
         self.assertEqual(raised.exception.identity_session, "identity-session-value")
+        self.assertTrue(raised.exception.ticket_sent)
+        self.assertTrue(self.connector._identity_ticket_sent)
         get_urls = self.session.urls("GET")
         self.assertTrue(any("verifyEmail" in url for url in get_urls))
         self.assertTrue(any("sendEmailTicket" in url for url in self.session.urls("POST")))
@@ -630,11 +634,13 @@ class TwoFactorLoginTests(unittest.IsolatedAsyncioTestCase):
             FakeResponse(body=_json_body({"code": 87001})),
         )
 
-        with self.assertRaises(TwoFactorAuthRequiredException):
+        with self.assertRaises(TwoFactorAuthRequiredException) as raised:
             await self.connector._raise_two_factor_exception(
                 "https://account.xiaomi.com/fe/service/identity/authStart?sid=xiaomiio&context=ctx1"
             )
         self.assertFalse(any("sendEmailTicket" in url for url in self.session.urls("POST")))
+        self.assertFalse(raised.exception.ticket_sent)
+        self.assertFalse(self.connector._identity_ticket_sent)
 
     async def test_identity_debug_logs_omit_secrets(self) -> None:
         secret_session = "identity-session-secret"
@@ -699,3 +705,88 @@ class TwoFactorLoginTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("identity_session", joined)
         self.assertIn("verifyEmail", joined)
         self.assertIn("json_code=", joined)
+
+    async def test_refuses_verify_when_ticket_not_sent(self) -> None:
+        with self.assertRaises(TwoFactorCompletionException):
+            await self.connector.continue_login_with_two_factor(
+                "123456", _two_factor_exception(ticket_sent=False)
+            )
+        self.assertFalse(any("verifyEmail" in url for url in self.session.urls("POST")))
+
+    async def test_does_not_send_a_second_email_ticket(self) -> None:
+        self.session.add(
+            "GET",
+            "authStart",
+            FakeResponse(url="https://account.xiaomi.com/fe/service/identity/authStart?sid=xiaomiio&context=ctx1"),
+        )
+        self.session.add("GET", "identity/list", _list_response())
+        self.session.add(
+            "GET",
+            "identity/auth/verifyEmail",
+            FakeResponse(body=_json_body({"code": 0, "maskedEmail": "a***@example.com"})),
+        )
+        self.session.add("POST", "sendEmailTicket", FakeResponse(body=_json_body({"code": 0})))
+
+        with self.assertRaises(TwoFactorAuthRequiredException):
+            await self.connector._raise_two_factor_exception(
+                "https://account.xiaomi.com/fe/service/identity/authStart?sid=xiaomiio&context=ctx1"
+            )
+        with self.assertRaises(TwoFactorAuthRequiredException) as raised:
+            await self.connector._raise_two_factor_exception(
+                "https://account.xiaomi.com/fe/service/identity/authStart?sid=xiaomiio&context=ctx1"
+            )
+
+        sends = [url for url in self.session.urls("POST") if "sendEmailTicket" in url]
+        self.assertEqual(len(sends), 1)
+        self.assertTrue(raised.exception.ticket_sent)
+
+    async def test_second_verify_skipped_when_service_token_present(self) -> None:
+        def sts(_session: RouterSession, _method: str, _url: str, _kwargs: dict[str, Any]) -> FakeResponse:
+            _session.cookie_jar.set("serviceToken", "service-token-value")
+            _session.cookie_jar.set("userId", "12345", **{"max-age": "2592000"})
+            return FakeResponse(status=200, body="ok", url=STS_URL)
+
+        self.session.add(
+            "POST",
+            "identity/auth/verifyEmail",
+            FakeResponse(body=_json_body({"code": 0, "location": SUCCESS_LOCATION})),
+        )
+        self.session.add(
+            "GET",
+            "identity/result/check",
+            FakeResponse(status=302, headers={"Location": AUTH2_END}),
+        )
+        self.session.add(
+            "GET",
+            "serviceLoginAuth2/end",
+            FakeResponse(
+                status=302,
+                headers={
+                    "Location": STS_URL,
+                    "extension-pragma": json.dumps({"ssecurity": SSECURITY}),
+                },
+            ),
+        )
+        self.session.add("GET", "sts.api.io.mi.com", sts)
+
+        first = await self.connector.continue_login_with_two_factor("654321", _two_factor_exception())
+        self.assertTrue(first)
+        self.assertTrue(self.connector.has_cloud_tokens())
+        second = await self.connector.continue_login_with_two_factor("654321", _two_factor_exception())
+        self.assertTrue(second)
+        verify_posts = [url for url in self.session.urls("POST") if "verifyEmail" in url]
+        self.assertEqual(len(verify_posts), 1)
+
+    async def test_70014_while_authenticated_is_success(self) -> None:
+        def verify(_session: RouterSession, _method: str, _url: str, kwargs: dict[str, Any]) -> FakeResponse:
+            self.connector._session_data.serviceToken = "already-present"
+            return FakeResponse(
+                body=_json_body(
+                    {"code": 70014, "tips": "Verification code error", "desc": "验证码错误"}
+                )
+            )
+
+        self.session.add("POST", "identity/auth/verifyEmail", verify)
+        result = await self.connector.continue_login_with_two_factor("111111", _two_factor_exception())
+        self.assertTrue(result)
+        self.assertTrue(any("verifyEmail" in url for url in self.session.urls("POST")))

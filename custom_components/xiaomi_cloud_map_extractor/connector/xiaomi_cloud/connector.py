@@ -89,6 +89,35 @@ class XiaomiCloudDeviceInfo:
     home_id: int
     user_id: int
 
+    def is_vacuum(self) -> bool:
+        spec = str(self.spec_type or "").lower()
+        model = str(self.model or "").lower()
+        return "vacuum" in spec or "vacuum" in model
+
+
+def sample_spec_types(devices: list[XiaomiCloudDeviceInfo], limit: int = 8) -> list[str]:
+    samples: list[str] = []
+    seen: set[str] = set()
+    for device in devices:
+        spec = str(device.spec_type or "")
+        if spec in seen:
+            continue
+        seen.add(spec)
+        samples.append(spec[:80])
+        if len(samples) >= limit:
+            break
+    return samples
+
+
+def _device_spec_type(raw_device: dict[str, Any]) -> str:
+    spec = raw_device.get("spec_type")
+    extra = raw_device.get("extra")
+    if not spec and isinstance(extra, dict):
+        spec = extra.get("spec_type")
+    if isinstance(spec, list):
+        return " ".join(str(item) for item in spec if item)
+    return str(spec or "")
+
 
 @dataclass
 class XiaomiCloudSessionData:
@@ -155,6 +184,7 @@ class XiaomiCloudConnector:
         self._session_data = None
         self._long_polling_url = None
         self.device_id = generate_device_id()
+        self._identity_ticket_sent = False
 
     async def create_session(self: Self) -> None:
         if self._session_data is not None and self._session_data.session is not None:
@@ -171,6 +201,7 @@ class XiaomiCloudConnector:
         headers = {"User-Agent": agent, "Content-Type": "application/x-www-form-urlencoded"}
 
         self._session_data = XiaomiCloudSessionData(session, headers)
+        self._identity_ticket_sent = False
 
     async def login_with_credentials(self: Self, username: str, password: str) -> str | None:
         self._username = username
@@ -662,6 +693,7 @@ class XiaomiCloudConnector:
             masked_destination=str(masked) if masked else None,
             locale=locale,
             identity_session=identity_session or None,
+            ticket_sent=self._identity_ticket_sent,
         )
 
     async def _send_identity_ticket(
@@ -673,6 +705,9 @@ class XiaomiCloudConnector:
         identity_session: str | None = None,
         captcha_code: str = "",
     ) -> dict[str, Any] | None:
+        if self._identity_ticket_sent and not captcha_code:
+            _LOGGER.debug("Skipping send%sTicket; ticket already sent this session", channel)
+            return None
         _response, parsed = await self._identity_request(
             "POST",
             f"https://account.xiaomi.com/identity/auth/send{channel}Ticket",
@@ -688,6 +723,7 @@ class XiaomiCloudConnector:
             include_ick=True,
         )
         if parsed.get("code") == 0:
+            self._identity_ticket_sent = True
             _LOGGER.info("Xiaomi identity ticket requested via send%sTicket", channel)
             return parsed
         _LOGGER.warning(
@@ -697,6 +733,13 @@ class XiaomiCloudConnector:
         )
         return parsed or None
 
+    def has_cloud_tokens(self) -> bool:
+        if self._session_data is None:
+            return False
+        if self._session_data.serviceToken:
+            return True
+        return bool(self._cookie_value("passToken", "https://account.xiaomi.com/"))
+
     async def continue_login_with_two_factor(self, code: str, exception: TwoFactorAuthRequiredException) -> bool:
         """Complete identity 2FA with the email/SMS ticket from Xiaomi."""
         headers = dict(exception.headers or self._session_data.headers)
@@ -704,6 +747,16 @@ class XiaomiCloudConnector:
         flag = exception.flag or IDENTITY_FLAG_EMAIL
         channel = identity_channel_name(flag)
         locale = exception.locale or self._identity_locale(exception.url)
+        if self.has_cloud_tokens():
+            _LOGGER.debug(
+                "Skipping verify%s; cloud session already present (serviceToken/passToken).",
+                channel,
+            )
+            return True
+        ticket_sent = exception.ticket_sent or self._identity_ticket_sent
+        if not ticket_sent:
+            _LOGGER.error("Refusing verify%s; no identity ticket was sent in this session", channel)
+            raise TwoFactorCompletionException()
         identity_session = exception.identity_session or self._cookie_value("identity_session")
         if identity_session:
             self._remember_identity_session(identity_session)
@@ -741,6 +794,13 @@ class XiaomiCloudConnector:
                 # Xiaomi is asking for a different identity option, not a mistyped ticket.
                 raise TwoFactorCompletionException()
             if parsed.get("code") in _INVALID_TICKET_CODES or parsed.get("code") not in (0, None):
+                if self.has_cloud_tokens():
+                    _LOGGER.debug(
+                        "verify%s code=%s but cloud session already present; treating as success",
+                        channel,
+                        parsed.get("code"),
+                    )
+                    return True
                 # Browser verification consumes the HA-side ticket (70014). Try finishing
                 # without verifyEmail before treating the code as mistyped.
                 if await self._complete_if_already_verified(exception):
@@ -877,7 +937,7 @@ class XiaomiCloudConnector:
         r = await self._session_data.get(end_url, headers=headers, allow_redirects=False)
         _LOGGER.debug("Auth2/end status=%s", r.status)
         text = await r.text()
-        _LOGGER.debug("Auth2/end body(trunc)=%s", text[:200])
+        _LOGGER.debug("Auth2/end body length=%s", len(text))
         if r.status == 200 and "Xiaomi Account - Tips" in text:
             r = await self._session_data.get(end_url, headers=headers, allow_redirects=False)
             _LOGGER.debug("Auth2/end(second) status=%s", r.status)
@@ -889,7 +949,11 @@ class XiaomiCloudConnector:
                 ep_json = json.loads(ext_prag)
                 ssec = ep_json.get("ssecurity")
                 psec = ep_json.get("psecurity")
-                _LOGGER.debug("extension-pragma present. ssecurity=%s psecurity=%s", ssec, psec)
+                _LOGGER.debug(
+                    "extension-pragma present. ssecurity=%s psecurity=%s",
+                    bool(ssec),
+                    bool(psec),
+                )
                 if ssec:
                     self._session_data.ssecurity = ssec
             except Exception as e:
@@ -906,7 +970,7 @@ class XiaomiCloudConnector:
 
         if sts_url:
             r = await self._session_data.get(sts_url, headers=headers, allow_redirects=True)
-            _LOGGER.debug("STS final URL: %s status=%s", r.url, r.status)
+            _LOGGER.debug("STS status=%s", r.status)
             if r.status == 200:
                 try:
                     sts_cookies = self._session_data.session.cookie_jar.filter_cookies(str(r.url))
@@ -1071,7 +1135,7 @@ class XiaomiCloudConnector:
                 name=device["name"],
                 model=device["model"],
                 token=device.get("token", ""),
-                spec_type=device.get("spec_type", ""),
+                spec_type=_device_spec_type(device),
                 local_ip=device.get("localip", None),
                 mac=device.get("mac", None),
                 server=server,
@@ -1085,13 +1149,31 @@ class XiaomiCloudConnector:
         countries_to_check = AVAILABLE_SERVERS if server is None else [server]
         device_coro_list = [self._get_devices_from_server(server) for server in countries_to_check]
         device_lists = await asyncio.gather(*device_coro_list)
-        return [device for device_list in device_lists for device in device_list]
+        devices = [device for device_list in device_lists for device in device_list]
+        _LOGGER.debug(
+            "Xiaomi cloud discovery total_devices=%s spec_with_vacuum=%s model_with_vacuum=%s matched_vacuums=%s sample_spec_types=%s",
+            len(devices),
+            sum(1 for device in devices if "vacuum" in str(device.spec_type or "").lower()),
+            sum(1 for device in devices if "vacuum" in str(device.model or "").lower()),
+            sum(1 for device in devices if device.is_vacuum()),
+            sample_spec_types(devices),
+        )
+        return devices
 
     async def _get_devices_from_server(self: Self, server: str) -> list[XiaomiCloudDeviceInfo]:
         homes = await self._get_homes(server)
         device_coro_list = [self._get_devices_from_home(server, home.home_id, home.owner) for home in homes]
         device_lists = await asyncio.gather(*device_coro_list)
-        return [device for device_list in device_lists for device in device_list]
+        devices = [device for device_list in device_lists for device in device_list]
+        _LOGGER.debug(
+            "Xiaomi cloud discovery server=%s homes=%s devices=%s spec_with_vacuum=%s sample_spec_types=%s",
+            server,
+            len(homes),
+            len(devices),
+            sum(1 for device in devices if "vacuum" in str(device.spec_type or "").lower()),
+            sample_spec_types(devices),
+        )
+        return devices
 
     async def get_device_details(self: Self, device_id: str, server: Optional[str] = None) -> XiaomiCloudDeviceInfo | None:
         devices = await self.get_devices(server)

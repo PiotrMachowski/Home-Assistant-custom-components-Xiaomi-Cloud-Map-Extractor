@@ -86,6 +86,7 @@ class XiaomiCloudMapExtractorFlowHandler(ConfigFlow, domain=DOMAIN):
         self._connector: XiaomiCloudConnector | None = None
         self._captcha_exception: CaptchaRequiredException | None = None
         self._two_factor_exception: TwoFactorAuthRequiredException | None = None
+        self._two_factor_completed: bool = False
         self._wait_for_login_task: Task | None = None
 
     @staticmethod
@@ -232,9 +233,13 @@ class XiaomiCloudMapExtractorFlowHandler(ConfigFlow, domain=DOMAIN):
             _LOGGER.error(e, exc_info=True)
             return self.async_abort(reason="unknown")
 
-        self._cloud_vacuums = [
-            device for device in devices_raw if "vacuum" in device.spec_type
-        ]
+        self._cloud_vacuums = [device for device in devices_raw if device.is_vacuum()]
+        _LOGGER.debug(
+            "Xiaomi cloud vacuums after filter: %s (from %s devices, spec_with_vacuum=%s)",
+            len(self._cloud_vacuums),
+            len(devices_raw),
+            sum(1 for device in devices_raw if "vacuum" in str(device.spec_type or "").lower()),
+        )
 
         if len(self._cloud_vacuums) == 0:
             return self.async_abort(reason="cloud_no_devices")
@@ -418,6 +423,10 @@ class XiaomiCloudMapExtractorFlowHandler(ConfigFlow, domain=DOMAIN):
     ) -> ConfigFlowResult:
         """Two-factor auth verification step."""
         errors: dict[str, str] = {}
+        if self._two_factor_completed or (
+            self._connector is not None and self._connector.has_cloud_tokens()
+        ):
+            return await self._after_auth()
 
         if user_input is not None:
             two_factor_code = (user_input.get(CONF_TWO_FACTOR_CODE) or "").strip()
@@ -430,6 +439,7 @@ class XiaomiCloudMapExtractorFlowHandler(ConfigFlow, domain=DOMAIN):
                     await self._connector.continue_login_after_external_two_factor(
                         self._two_factor_exception
                     )
+                self._two_factor_completed = True
                 return await self._after_auth()
             except InvalidTwoFactorCodeException:
                 errors[CONF_TWO_FACTOR_CODE] = "invalid_two_factor"

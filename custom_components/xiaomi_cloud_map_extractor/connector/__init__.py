@@ -139,7 +139,12 @@ class XiaomiCloudMapExtractorConnector:
             _LOGGER.debug("Created device, used api: %s", self._used_api)
             self._status = XiaomiCloudMapExtractorConnectorStatus.OK
         else:
-            _LOGGER.error("Failed to retrieve model")
+            _LOGGER.error(
+                "Failed to retrieve device details for %s on server %s "
+                "(device not present in the cloud account)",
+                self._config.device_id,
+                self._config.server,
+            )
             raise DeviceNotFoundException()
 
     def _should_get_map(self: Self) -> bool:
@@ -191,12 +196,15 @@ class XiaomiCloudMapExtractorConnector:
                 self._map_cache.additional_vacuum_data = self._vacuum_connector.additional_data()
 
     def _create_device(self: Self, device_details: XiaomiCloudDeviceInfo) -> BaseXiaomiCloudVacuum:
+        # The cloud device list carries the current LAN address; prefer it over
+        # the address captured when the config entry was created (DHCP moves).
+        host = device_details.local_ip or self._config.host
         vacuum_config = VacuumConfig(
             self._cloud_connector,
             device_details,
             self._config.server,
             self._config.device_id,
-            self._config.host,
+            host,
             self._config.token,
             self._config.model,
             self._config.colors,

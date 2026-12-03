@@ -32,6 +32,36 @@ from ..utils.dict_operations import path_extractor
 
 _LOGGER = logging.getLogger(__name__)
 
+# Xiaomi sometimes answers an expired/invalid session with HTTP 200 and
+# ``{"code": 0, "message": "SERVICETOKEN_EXPIRED"}`` instead of HTTP 401/403.
+# Treat those payloads as authentication errors so the config entry asks for
+# re-authentication instead of silently ending up with an empty device list.
+_AUTH_ERROR_MESSAGES = {
+    "SERVICETOKEN_EXPIRED",
+    "SERVICE_TOKEN_EXPIRED",
+    "SERVICETOKEN INVALID",
+    "INVALID SIGNATURE",
+    "AUTH ERR",
+    "AUTH ERROR",
+    "LOGIN REQUIRED",
+    "SESSION EXPIRED",
+}
+
+
+def _auth_error_message(payload: Any) -> str | None:
+    if not isinstance(payload, dict):
+        return None
+    code = payload.get("code")
+    message = str(payload.get("message") or payload.get("msg") or "").strip()
+    upper = message.upper()
+    if code in (401, 403):
+        return message or f"authentication error (code {code})"
+    if upper in _AUTH_ERROR_MESSAGES:
+        return message
+    if "TOKEN_EXPIRED" in upper or "INVALID SIGNATURE" in upper:
+        return message
+    return None
+
 
 @dataclass
 class XiaomiCloudConnectorConfig:
@@ -89,8 +119,11 @@ class XiaomiCloudSessionData:
     expiration: datetime.datetime | None = None
 
     def is_authenticated(self) -> bool:
-        _LOGGER.debug("Authentication check: " + self.__repr__())
-        return self.serviceToken is not None and self.expiration > datetime.datetime.now() + datetime.timedelta(days=1)
+        return (
+            self.serviceToken is not None
+            and self.expiration is not None
+            and self.expiration > datetime.datetime.now() + datetime.timedelta(days=1)
+        )
 
     async def get(self: Self, url: StrOrURL, **kwargs: Unpack[_RequestOptions]):
         passed_headers = kwargs.pop("headers", {})
@@ -646,11 +679,23 @@ class XiaomiCloudConnector:
         homes = []
         try:
             homes_response = await self.execute_api_call_encrypted(url, params)
+        except (FailedLoginException, FailedConnectionException):
+            raise
         except Exception as e:
             _LOGGER.debug("Error when retrieving homes from server %s: %s", server, e)
-            homes_response = None
+            raise FailedConnectionException(e)
         if homes_response is None:
-            return homes
+            raise FailedConnectionException(
+                Exception(f"No response from homes API on server {server}")
+            )
+        if isinstance(homes_response, dict) and homes_response.get("code") not in (None, 0):
+            raise FailedConnectionException(
+                Exception(
+                    "Homes API error on server "
+                    f"{server}: code={homes_response.get('code')} "
+                    f"message={homes_response.get('message')}"
+                )
+            )
         if homes_list := path_extractor(homes_response, "result.homelist"):
             homes.extend([XiaomiCloudHome(int(home["id"]), home["uid"]) for home in homes_list])
         if homes_list := path_extractor(homes_response, "result.share_home_list"):
@@ -673,11 +718,24 @@ class XiaomiCloudConnector:
             )
         }
         try:
-            if (response := await self.execute_api_call_encrypted(url, params)) is None:
-                return []
-        except FailedConnectionException | TimeoutError as e:
+            response = await self.execute_api_call_encrypted(url, params)
+        except (FailedLoginException, FailedConnectionException):
+            raise
+        except (TimeoutError, asyncio.TimeoutError) as e:
             _LOGGER.error("Failed to get devices from home: %s", e)
-            return []
+            raise FailedConnectionException(e)
+        if response is None:
+            raise FailedConnectionException(
+                Exception(f"No response from device list API (home {home_id})")
+            )
+        if isinstance(response, dict) and response.get("code") not in (None, 0):
+            raise FailedConnectionException(
+                Exception(
+                    "Device list API error (home "
+                    f"{home_id}): code={response.get('code')} "
+                    f"message={response.get('message')}"
+                )
+            )
 
         if (raw_devices := response["result"]["device_info"]) is None:
             return []
@@ -756,7 +814,22 @@ class XiaomiCloudConnector:
             raise FailedConnectionException(e)
         if response.status == 200:
             decoded = decrypt_rc4(self._signed_nonce(fields["_nonce"]), response_text)
-            return json.loads(decoded)
+            payload = json.loads(decoded)
+            if (auth_error := _auth_error_message(payload)) is not None:
+                _LOGGER.warning(
+                    "Xiaomi cloud rejected the session (%s); re-authentication required",
+                    auth_error,
+                )
+                if self._session_data is not None:
+                    self._session_data.expiration = None
+                raise FailedLoginException(auth_error)
+            if isinstance(payload, dict) and payload.get("code") not in (None, 0):
+                _LOGGER.warning(
+                    "Xiaomi cloud API error: code=%s message=%s",
+                    payload.get("code"),
+                    payload.get("message"),
+                )
+            return payload
         if response.status in [401, 403]:
             raise FailedLoginException()
         else:

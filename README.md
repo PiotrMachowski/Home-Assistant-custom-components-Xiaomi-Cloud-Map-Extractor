@@ -580,3 +580,6 @@ If you want to support my work with a donation you can use one of the following 
 
 [revolut_me]: https://revolut.me/314ma
 <!-- piotrmachowski_support_links_end -->
+## Optional usage counters
+
+See [Cloud Quota Guard request counters](docs/quota-guard.md) for the integration-owned opt-in interface.

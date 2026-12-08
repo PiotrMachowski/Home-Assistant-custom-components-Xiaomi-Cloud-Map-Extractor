@@ -56,14 +56,10 @@ async def test_setup_factory_offers_future_sessions_from_the_same_entry(hass):
         factory = connector.call_args.args[0]
         assert entry.runtime_data.quota_guard_sessions == ()
         first = factory()
-        try:
-            assert entry.runtime_data.quota_guard_sessions == (first,)
-            await first.close()
-            assert entry.runtime_data.quota_guard_sessions == ()
-            replacement = factory()
-            try:
-                assert entry.runtime_data.quota_guard_sessions == (replacement,)
-            finally:
-                await replacement.close()
-        finally:
-            await first.close()
+        assert entry.runtime_data.quota_guard_sessions == (first,)
+        replacement = factory()
+        assert first is not replacement
+        assert set(entry.runtime_data.quota_guard_sessions) == {first, replacement}
+        # HA owns cleanup of sessions made by async_create_clientsession. The
+        # hass fixture closes them; the separate runtime test covers filtering
+        # closed/replaced sessions without closing HA-managed sessions manually.

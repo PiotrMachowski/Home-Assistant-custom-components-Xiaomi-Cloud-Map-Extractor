@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+from weakref import WeakSet
 
 from aiohttp import ClientSession
 from homeassistant.const import (
@@ -49,14 +50,18 @@ _LOGGER = logging.getLogger(__name__)
 async def async_setup_entry(hass: HomeAssistant, entry: XiaomiCloudMapExtractorConfigEntry) -> bool:
     xcme_configuration = to_configuration(entry)
 
+    owned_sessions = WeakSet()
+
     def session_creator() -> ClientSession:
-        return async_create_clientsession(hass)
+        session = async_create_clientsession(hass)
+        owned_sessions.add(session)
+        return session
 
     connector_config = await restore_connector_config(hass, xcme_configuration.mac)
     xcme_connector = XiaomiCloudMapExtractorConnector(session_creator, xcme_configuration, connector_config)
     xcme_update_coordinator = XiaomiCloudMapExtractorDataUpdateCoordinator(hass, xcme_connector)
     await xcme_update_coordinator.async_config_entry_first_refresh()
-    entry.runtime_data = XiaomiCloudMapExtractorRuntimeData(xcme_update_coordinator)
+    entry.runtime_data = XiaomiCloudMapExtractorRuntimeData(xcme_update_coordinator, owned_sessions)
     await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
     entry.async_on_unload(entry.add_update_listener(async_reload_entry))

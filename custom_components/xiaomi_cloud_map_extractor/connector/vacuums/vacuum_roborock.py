@@ -94,7 +94,7 @@ class RoborockCloudVacuum(BaseXiaomiCloudVacuum):
         while map_name == MISSING_MAP_VALUE and remaining_attempts > 0:
             _LOGGER.debug("Retrieving map name from device, remaining_attempts: %d", remaining_attempts)
             try:
-                map_name = self._vacuum.map()[0]  # todo async
+                map_name = self._request_map_name()  # todo async
                 _LOGGER.debug("Map name %s", map_name)
                 if map_name != MISSING_MAP_VALUE:
                     return map_name
@@ -106,3 +106,6 @@ class RoborockCloudVacuum(BaseXiaomiCloudVacuum):
                 remaining_attempts = remaining_attempts - 1
                 await self._backoff.sleep()
         return map_name
+
+    def _request_map_name(self: Self) -> str:
+        return self._vacuum.map()[0]

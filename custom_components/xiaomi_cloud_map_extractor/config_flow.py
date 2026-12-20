@@ -283,15 +283,24 @@ class XiaomiCloudMapExtractorFlowHandler(ConfigFlow, domain=DOMAIN):
             if not await self._validate_vacuum(host, token, VacuumApi(used_map_api)):
                 errors["base"] = "invalid_vacuum"
             else:
+                if not self._cloud_vacuum.mac:
+                    return self.async_abort(reason="cloud_no_devices")
                 unique_id = format_mac(self._cloud_vacuum.mac)
-
-                existing_entry = next(
-                    filter(
-                        lambda entry: entry.data[CONF_HOST] == host,
-                        self._async_current_entries(include_ignore=False),
-                    ),
-                    None,
-                )
+                existing_entry = None
+                if self.source == SOURCE_REAUTH:
+                    existing_entry = self._get_reauth_entry()
+                    stored_mac = existing_entry.data.get(CONF_MAC) or existing_entry.unique_id
+                    if stored_mac:
+                        matches = format_mac(stored_mac) == unique_id
+                    elif device_id := existing_entry.data.get(CONF_DEVICE_ID):
+                        matches = device_id == self._cloud_vacuum.device_id
+                    else:
+                        # A failed YAML import can leave only the original token.
+                        matches = bool(self._cloud_vacuum.token) and (
+                            existing_entry.data.get(CONF_TOKEN) == self._cloud_vacuum.token
+                        )
+                    if not matches:
+                        return self.async_abort(reason="wrong_device")
                 await self.async_set_unique_id(
                     unique_id, raise_on_progress=False
                 )
@@ -299,7 +308,7 @@ class XiaomiCloudMapExtractorFlowHandler(ConfigFlow, domain=DOMAIN):
                     self._abort_if_unique_id_configured()
                 self._connector.server = self._cloud_vacuum.server
                 await save_connector_config(self.hass, self._cloud_vacuum.mac, self._connector.to_config())
-                if existing_entry or self.source == SOURCE_REAUTH:
+                if existing_entry is not None:
                     data = existing_entry.data.copy()
                     data[CONF_HOST] = host
                     data[CONF_TOKEN] = token

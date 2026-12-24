@@ -3,6 +3,7 @@ from typing import Self
 
 from miio import RoborockVacuum, DeviceException
 
+from vacuum_map_parser_base.map_data_parser import MapDataParser
 from vacuum_map_parser_roborock.map_data_parser import RoborockMapDataParser
 from .base.model import VacuumConfig, VacuumApi
 from .base.vacuum_base import BaseXiaomiCloudVacuum
@@ -84,7 +85,7 @@ class RoborockCloudVacuum(BaseXiaomiCloudVacuum):
         return "gz"
 
     @property
-    def map_data_parser(self: Self) -> RoborockMapDataParser:
+    def map_data_parser(self: Self) -> MapDataParser:
         return self._roborock_map_data_parser
 
     async def get_map_name(self: Self) -> str:
@@ -94,7 +95,7 @@ class RoborockCloudVacuum(BaseXiaomiCloudVacuum):
         while map_name == MISSING_MAP_VALUE and remaining_attempts > 0:
             _LOGGER.debug("Retrieving map name from device, remaining_attempts: %d", remaining_attempts)
             try:
-                map_name = self._vacuum.map()[0]  # todo async
+                map_name = self._request_map_name()  # todo async
                 _LOGGER.debug("Map name %s", map_name)
                 if map_name != MISSING_MAP_VALUE:
                     return map_name
@@ -106,3 +107,6 @@ class RoborockCloudVacuum(BaseXiaomiCloudVacuum):
                 remaining_attempts = remaining_attempts - 1
                 await self._backoff.sleep()
         return map_name
+
+    def _request_map_name(self: Self) -> str:
+        return self._vacuum.map()[0]

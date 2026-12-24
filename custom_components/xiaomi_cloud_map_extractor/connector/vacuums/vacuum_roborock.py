@@ -3,6 +3,7 @@ from typing import Self
 
 from miio import RoborockVacuum, DeviceException
 
+from vacuum_map_parser_base.map_data_parser import MapDataParser
 from vacuum_map_parser_roborock.map_data_parser import RoborockMapDataParser
 from .base.model import VacuumConfig, VacuumApi
 from .base.vacuum_base import BaseXiaomiCloudVacuum
@@ -84,7 +85,7 @@ class RoborockCloudVacuum(BaseXiaomiCloudVacuum):
         return "gz"
 
     @property
-    def map_data_parser(self: Self) -> RoborockMapDataParser:
+    def map_data_parser(self: Self) -> MapDataParser:
         return self._roborock_map_data_parser
 
     async def get_map_name(self: Self) -> str:

@@ -121,6 +121,10 @@ class XiaomiCloudSessionData:
             cookie_jar.update_cookies(cookies, URL(domain))
 
 
+class ServiceTokenExpired(FailedLoginException):
+    """Xiaomi explicitly rejected an otherwise unexpired cloud session."""
+
+
 # noinspection PyBroadException
 class XiaomiCloudConnector:
     _username: str | None
@@ -646,6 +650,8 @@ class XiaomiCloudConnector:
         homes = []
         try:
             homes_response = await self.execute_api_call_encrypted(url, params)
+        except FailedLoginException:
+            raise
         except Exception as e:
             _LOGGER.debug("Error when retrieving homes from server %s: %s", server, e)
             homes_response = None
@@ -675,7 +681,7 @@ class XiaomiCloudConnector:
         try:
             if (response := await self.execute_api_call_encrypted(url, params)) is None:
                 return []
-        except FailedConnectionException | TimeoutError as e:
+        except (FailedConnectionException, TimeoutError) as e:
             _LOGGER.error("Failed to get devices from home: %s", e)
             return []
 
@@ -698,10 +704,24 @@ class XiaomiCloudConnector:
         ]
 
     async def get_devices(self: Self, server: Optional[str] = None) -> list[XiaomiCloudDeviceInfo]:
-        countries_to_check = AVAILABLE_SERVERS if server is None else [server]
-        device_coro_list = [self._get_devices_from_server(server) for server in countries_to_check]
-        device_lists = await asyncio.gather(*device_coro_list)
-        return [device for device_list in device_lists for device in device_list]
+        if server is not None:
+            return await self._get_devices_from_server(server)
+
+        # During setup, a rejection in one region must not hide devices in another.
+        errors = []
+
+        async def scan(region: str) -> list[XiaomiCloudDeviceInfo]:
+            try:
+                return await self._get_devices_from_server(region)
+            except FailedLoginException as err:
+                errors.append(err)
+                return []
+
+        device_lists = await asyncio.gather(*(scan(region) for region in AVAILABLE_SERVERS))
+        devices = [device for device_list in device_lists for device in device_list]
+        if errors and len(errors) == len(device_lists):
+            raise errors[0]
+        return devices
 
     async def _get_devices_from_server(self: Self, server: str) -> list[XiaomiCloudDeviceInfo]:
         homes = await self._get_homes(server)
@@ -757,6 +777,15 @@ class XiaomiCloudConnector:
         if response.status == 200:
             decoded = decrypt_rc4(self._signed_nonce(fields["_nonce"]), response_text)
             return json.loads(decoded)
+        if response.status == 426:
+            # Unlike successful responses, this error is plain JSON, even
+            # with code 0. An unrelated HTTP Upgrade Required is not a login error.
+            try:
+                error = json.loads(response_text)
+            except json.JSONDecodeError:
+                return None
+            if isinstance(error, dict) and error.get("message") == "SERVICETOKEN_EXPIRED":
+                raise ServiceTokenExpired("Xiaomi cloud service token expired")
         if response.status in [401, 403]:
             raise FailedLoginException()
         else:
